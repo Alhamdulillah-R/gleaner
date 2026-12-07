@@ -260,7 +260,7 @@ func (p *Provider) instanceTypes(region string) []string {
  * Offerings 列出候选机型在各可用区有货的 spot 报价, 地域的网络要先建好。
  */
 func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offering, error) {
-	net, err := p.network(ctx, region)
+	zones, err := p.launchZones(ctx, region)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +277,7 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 
 	type pair struct{ zone, instanceType string }
 	var pairs []pair
-	for _, zone := range slices.Sorted(maps.Keys(net.vswitches)) {
+	for _, zone := range zones {
 		stocked, err := p.stockedTypes(ctx, client, region, zone, *p.cfg.SpotDurationHours)
 		if err != nil {
 			return nil, err

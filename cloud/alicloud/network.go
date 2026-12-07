@@ -24,25 +24,80 @@ const vpcCIDR = "172.16.0.0/16"
  * network 找到地域里能开机的网络: 先看配置, 再按 tag 找自建的, 不会新建。
  */
 func (p *Provider) network(ctx context.Context, region string) (network, error) {
-	p.mu.Lock()
-	net, ok := p.networks[region]
-	p.mu.Unlock()
-	if ok {
-		return net, nil
-	}
-
-	net, found, err := p.findNetwork(ctx, region)
+	net, found, err := p.lookupNetwork(ctx, region)
 	if err != nil {
 		return network{}, err
 	}
 	if !found {
 		return network{}, fmt.Errorf("alicloud: region %s has no network yet, enable the region to create one", region)
 	}
+	return net, nil
+}
+
+/**
+ * lookupNetwork 先查配置和缓存, 再按 tag 找自建的网络。
+ */
+func (p *Provider) lookupNetwork(ctx context.Context, region string) (network, bool, error) {
+	p.mu.Lock()
+	net, ok := p.networks[region]
+	p.mu.Unlock()
+	if ok {
+		return net, true, nil
+	}
+
+	net, found, err := p.findNetwork(ctx, region)
+	if err != nil || !found {
+		return network{}, false, err
+	}
 
 	p.mu.Lock()
 	p.networks[region] = net
 	p.mu.Unlock()
-	return net, nil
+	return net, true, nil
+}
+
+/**
+ * launchZones 是能开实例的可用区: 有网络就是交换机所在的可用区, 还没建网络就是建网络时会覆盖的可用区。
+ */
+func (p *Provider) launchZones(ctx context.Context, region string) ([]string, error) {
+	net, found, err := p.lookupNetwork(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return slices.Sorted(maps.Keys(net.vswitches)), nil
+	}
+
+	client, err := p.ecs(region)
+	if err != nil {
+		return nil, err
+	}
+	return p.networkZones(ctx, client, region)
+}
+
+/**
+ * networkZones 是地域里能同时建交换机和开实例的可用区, 建网络时每个都建一个交换机。
+ */
+func (p *Provider) networkZones(ctx context.Context, client *ecs.Client, region string) ([]string, error) {
+	resp, err := client.DescribeZonesWithContext(ctx, &ecs.DescribeZonesRequest{
+		RegionId: dara.String(region),
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("alicloud: DescribeZones %s: %w", region, err)
+	}
+
+	zones := []string{}
+	for _, z := range resp.Body.Zones.Zone {
+		if z.AvailableResourceCreation == nil {
+			continue
+		}
+		types := dara.StringSliceValue(z.AvailableResourceCreation.ResourceTypes)
+		if slices.Contains(types, "Instance") && slices.Contains(types, "VSwitch") {
+			zones = append(zones, dara.StringValue(z.ZoneId))
+		}
+	}
+	slices.Sort(zones)
+	return zones, nil
 }
 
 /**
@@ -224,24 +279,10 @@ func (p *Provider) ensureVSwitches(ctx context.Context, region, vpcID string) (m
 		return nil, err
 	}
 
-	zonesResp, err := ecsClient.DescribeZonesWithContext(ctx, &ecs.DescribeZonesRequest{
-		RegionId: dara.String(region),
-	}, &dara.RuntimeOptions{})
+	zones, err := p.networkZones(ctx, ecsClient, region)
 	if err != nil {
-		return nil, fmt.Errorf("alicloud: DescribeZones %s: %w", region, err)
+		return nil, err
 	}
-
-	var zones []string
-	for _, z := range zonesResp.Body.Zones.Zone {
-		if z.AvailableResourceCreation == nil {
-			continue
-		}
-		types := dara.StringSliceValue(z.AvailableResourceCreation.ResourceTypes)
-		if slices.Contains(types, "Instance") && slices.Contains(types, "VSwitch") {
-			zones = append(zones, dara.StringValue(z.ZoneId))
-		}
-	}
-	slices.Sort(zones)
 
 	existing, err := p.describeVSwitches(ctx, region, vpcID)
 	if err != nil {
