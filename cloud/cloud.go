@@ -1,0 +1,171 @@
+package cloud
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+/**
+ * Offering 是某个地域里一种可开的 spot 机型和它的当前报价。
+ */
+type Offering struct {
+	Region       string
+	Zone         string
+	InstanceType string
+	CPU          int
+	MemoryGiB    float64
+	// amd64 / arm64
+	Arch string
+	// 每小时 spot 价, 币种见 Currency
+	PricePerHour float64
+	Currency     string
+}
+
+/**
+ * LaunchSpec 描述要开的一台 spot 实例。
+ */
+type LaunchSpec struct {
+	Region       string
+	Zone         string
+	InstanceType string
+	Image        string
+	// 开机时交给实例的启动数据, agent 从实例 metadata 里读回
+	UserData string
+	// 出价上限, 0 表示跟随市场价
+	MaxPricePerHour float64
+	Tags            map[string]string
+}
+
+type InstanceState string
+
+const (
+	StatePending  InstanceState = "pending"
+	StateRunning  InstanceState = "running"
+	StateStopping InstanceState = "stopping"
+)
+
+/**
+ * Instance 是 provider 看到的一台存活实例。
+ */
+type Instance struct {
+	ID           string
+	Region       string
+	Zone         string
+	InstanceType string
+	State        InstanceState
+	PrivateIP    string
+	LaunchedAt   time.Time
+	Tags         map[string]string
+}
+
+/**
+ * ReclaimNotice 是云厂商发出的回收通知。
+ */
+type ReclaimNotice struct {
+	// 实例会在这个时间点被收走
+	At time.Time
+}
+
+/**
+ * Provider 在控制面一侧对接一家云: 报价、开机、关机、列实例。
+ */
+type Provider interface {
+	Offerings(ctx context.Context, region string) ([]Offering, error)
+	Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
+	Terminate(ctx context.Context, ids []string) error
+	// 只返回还活着的实例, 每个 tag 都要匹配
+	List(ctx context.Context, tags map[string]string) ([]Instance, error)
+	Close() error
+}
+
+/**
+ * Metadata 在实例内部读自己的信息, 跑在 agent 里。
+ */
+type Metadata interface {
+	InstanceID(ctx context.Context) (string, error)
+	UserData(ctx context.Context) (string, error)
+	// 收到回收通知时送出一次, 之后或 ctx 结束时关闭 channel
+	WatchReclaim(ctx context.Context) (<-chan ReclaimNotice, error)
+}
+
+/**
+ * Driver 是一家云的两端实现, 各自的 init 里调 Register 注册。
+ */
+type Driver struct {
+	// raw 是这家云自己的配置 JSON
+	NewProvider func(raw json.RawMessage) (Provider, error)
+	NewMetadata func() (Metadata, error)
+}
+
+var (
+	driversMu sync.RWMutex
+	drivers   = map[string]Driver{}
+)
+
+/**
+ * Register 注册一个 driver, 重名或缺实现直接 panic。
+ */
+func Register(name string, d Driver) {
+	driversMu.Lock()
+	defer driversMu.Unlock()
+
+	if d.NewProvider == nil || d.NewMetadata == nil {
+		panic(fmt.Sprintf("cloud: driver %q is incomplete", name))
+	}
+	if _, dup := drivers[name]; dup {
+		panic(fmt.Sprintf("cloud: driver %q registered twice", name))
+	}
+	drivers[name] = d
+}
+
+/**
+ * Drivers 返回已注册的 driver 名, 按字母序。
+ */
+func Drivers() []string {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+
+	names := make([]string, 0, len(drivers))
+	for name := range drivers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+/**
+ * OpenProvider 按名字建一个控制面侧的 Provider。
+ */
+func OpenProvider(name string, raw json.RawMessage) (Provider, error) {
+	d, err := lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	return d.NewProvider(raw)
+}
+
+/**
+ * OpenMetadata 按名字建一个实例侧的 Metadata。
+ */
+func OpenMetadata(name string) (Metadata, error) {
+	d, err := lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	return d.NewMetadata()
+}
+
+func lookup(name string) (Driver, error) {
+	driversMu.RLock()
+	d, ok := drivers[name]
+	driversMu.RUnlock()
+
+	if !ok {
+		return Driver{}, fmt.Errorf("cloud: unknown driver %q (registered: %v)", name, Drivers())
+	}
+	return d, nil
+}

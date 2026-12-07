@@ -13,7 +13,7 @@ drains workers when the cloud reclaims them, and launches replacements automatic
 
 Spot capacity is the same hardware as on-demand, sold at a fraction of the price.
 In December 2026 we measured Tencent Cloud spot prices at 8%–20% of on-demand.
-The catch is that the cloud can take the machine back with about two minutes' notice.
+The catch is that the cloud can take the machine back with only minutes of notice.
 
 For a stateless service that catch is an engineering problem. It is not a reason to pay
 five times more. Gleaner solves it once, so the service itself does not have to:
@@ -116,41 +116,75 @@ that has never run the service gets a benchmark round before it receives real tr
 
 ## Plugins
 
-Gleaner is built around four interfaces. Implementations register themselves at compile
-time, the same way `database/sql` drivers do.
+Every moving part of Gleaner is an interface: the cloud, the placement optimizer and the
+workload. Each implementation is a self-contained type that can be swapped in or removed
+without touching the rest. Implementations register themselves at compile time, the same
+way `database/sql` drivers do.
+
+### Cloud
+
+A cloud is a driver in package `cloud`. A driver has two halves: a `Provider` used by the
+brain, and a `Metadata` used by the agent running on the instance.
 
 ```go
-// Provider talks to a cloud: prices, launch, terminate, list.
+// Provider talks to a cloud from the control plane.
 type Provider interface {
     Offerings(ctx context.Context, region string) ([]Offering, error)
     Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
     Terminate(ctx context.Context, ids []string) error
     List(ctx context.Context, tags map[string]string) ([]Instance, error)
+    Close() error
 }
 
-// ReclaimWatcher runs inside the agent and reports the provider's reclaim notice.
-type ReclaimWatcher interface {
-    Watch(ctx context.Context) (<-chan ReclaimNotice, error)
+// Metadata reads the instance's own information from inside the instance.
+type Metadata interface {
+    InstanceID(ctx context.Context) (string, error)
+    UserData(ctx context.Context) (string, error)
+    WatchReclaim(ctx context.Context) (<-chan ReclaimNotice, error)
 }
 
-// Optimizer turns observed state and demand into a placement plan.
-type Optimizer interface {
-    Plan(state ClusterState, demand Demand) (Plan, error)
-}
-
-// Workload describes the service: image, health check, concurrency per core.
-type Workload interface {
-    Spec() WorkloadSpec
+func init() {
+    cloud.Register("mycloud", cloud.Driver{
+        NewProvider: newProvider, // func(raw json.RawMessage) (cloud.Provider, error)
+        NewMetadata: newMetadata, // func() (cloud.Metadata, error)
+    })
 }
 ```
 
-| Plugin | Built in |
+| Driver | Status |
 |---|---|
-| Provider / ReclaimWatcher | `tencentcloud` (CVM spot), `local` (runs workers as local processes, for development and CI) |
-| Optimizer | `cost` (the formula above) |
-| Workload | `container` (any OCI image with an HTTP health check) |
+| `local` | Done. Instances are child processes. A local metadata endpoint serves instance ID, user data and reclaim notices, and reclaims can be triggered by hand or at a random rate. For development and CI |
+| `alicloud` | Next. ECS preemptible instances |
+| `tencentcloud` | Planned. CVM spot instances |
 
-An out-of-process gRPC protocol for third-party providers is planned, so that a new cloud
+### Optimizer
+
+An optimizer turns observed state and demand into a placement plan: how many instances of
+which type in which region.
+
+```go
+type Optimizer interface {
+    Plan(ctx context.Context, state ClusterState, demand Demand) (Plan, error)
+}
+```
+
+Built in: `cost`, the formula in [Placement](#placement).
+
+### Workload
+
+A workload is the service Gleaner keeps running: how to start it on a worker, how to tell
+that it is healthy, and how much concurrency one instance can take.
+
+```go
+type Workload interface {
+    Spec() WorkloadSpec
+    Healthy(ctx context.Context, addr string) error
+}
+```
+
+Built in: `container`, any OCI image with an HTTP health check.
+
+An out-of-process gRPC protocol for third-party plugins is planned, so that a new cloud
 can be added without forking Gleaner.
 
 ## Relay mode (optional)
@@ -172,7 +206,8 @@ theoretical values.
 
 | Version | Scope |
 |---|---|
-| v0.1 | `tencentcloud` and `local` providers, agent, single-region gateway, reclaim drain and replacement, spending limits |
+| v0.1 | `local` and `alicloud` drivers, agent, single-region gateway, reclaim drain and replacement, spending limits |
+| v0.1.x | `tencentcloud` driver |
 | v0.2 | Multiple regions, client-side weighted routing and failover between two replicas, relay mode |
 | v0.3 | Brain adjusts desired capacity per region from measured data, built-in benchmark rounds |
 | Later | More providers, out-of-process provider protocol |

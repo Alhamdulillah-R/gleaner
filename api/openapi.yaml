@@ -1,0 +1,1211 @@
+openapi: 3.1.0
+info:
+  title: Gleaner brain API
+  version: 0.1.0-alpha
+  description: |
+    Control-plane API served by `gleaner brain`. The console and the CLI use it.
+    It is never on the request data path.
+
+    Conventions:
+    - All times are RFC 3339 in UTC.
+    - Money is a JSON number in the currency named by the nearest `currency` field.
+    - Errors use the `Error` schema with a stable `code`.
+    - Until v0.1.0 is released, breaking changes are allowed.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: /api/v1
+
+security:
+  - adminToken: []
+
+tags:
+  - name: overview
+    description: Dashboard summary and alerts.
+  - name: gateways
+    description: Regional gateways, the fixed entry point of each region.
+  - name: instances
+    description: Spot workers and manual actions on them.
+  - name: workloads
+    description: Live status of the services Gleaner keeps running.
+  - name: placement
+    description: Optimizer input, current plan and what-if previews.
+  - name: events
+    description: Fleet history and the live event stream.
+  - name: cost
+    description: Spend reports.
+  - name: metrics
+    description: Time series for charts.
+  - name: settings
+    description: Runtime settings, versioned.
+  - name: tokens
+    description: Client tokens accepted by gateways.
+  - name: control
+    description: Pause, resume and emergency actions.
+  - name: drivers
+    description: Enabled cloud drivers and their offerings.
+
+paths:
+  /overview:
+    get:
+      tags: [overview]
+      summary: Dashboard summary
+      operationId: getOverview
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Overview" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /gateways:
+    get:
+      tags: [gateways]
+      summary: List regional gateways
+      operationId: listGateways
+      parameters:
+        - $ref: "#/components/parameters/Region"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Gateway" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /gateways/{id}:
+    get:
+      tags: [gateways]
+      summary: Get one gateway
+      operationId: getGateway
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Gateway" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /instances:
+    get:
+      tags: [instances]
+      summary: List instances
+      description: Terminated instances are returned only when `state=terminated` is requested.
+      operationId: listInstances
+      parameters:
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/Workload"
+        - name: state
+          in: query
+          schema: { $ref: "#/components/schemas/InstanceState" }
+        - name: gateway_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Instance" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /instances/{id}:
+    get:
+      tags: [instances]
+      summary: Get one instance
+      operationId: getInstance
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Instance" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /instances/{id}/drain:
+    post:
+      tags: [instances]
+      summary: Stop sending new work to an instance and let in-flight work finish
+      operationId: drainInstance
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "202":
+          description: Drain started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Instance" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /instances/{id}/terminate:
+    post:
+      tags: [instances]
+      summary: Release an instance immediately, without draining
+      operationId: terminateInstance
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "202":
+          description: Termination requested
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Instance" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /workloads:
+    get:
+      tags: [workloads]
+      summary: Live status of every workload
+      description: Read-only. Workload definitions are edited through `/settings`.
+      operationId: listWorkloads
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/WorkloadStatus" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /placement/candidates:
+    get:
+      tags: [placement]
+      summary: Every (region, instance type) the optimizer considers, with measured data
+      operationId: listCandidates
+      parameters:
+        - $ref: "#/components/parameters/Workload"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [currency, items]
+                properties:
+                  currency: { type: string, examples: [CNY] }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Candidate" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /placement/plan:
+    get:
+      tags: [placement]
+      summary: Current desired placement and how far the fleet is from it
+      operationId: getPlan
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Plan" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /placement/preview:
+    post:
+      tags: [placement]
+      summary: Compute the plan a settings draft would produce, without applying it
+      operationId: previewPlan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SettingsBody" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Plan" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /events:
+    get:
+      tags: [events]
+      summary: Event history, newest first
+      operationId: listEvents
+      parameters:
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/Workload"
+        - name: type
+          in: query
+          description: Comma-separated event types.
+          schema: { type: string }
+        - name: instance_id
+          in: query
+          schema: { type: string }
+        - name: before
+          in: query
+          description: Return events older than this event ID, for pagination.
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Event" }
+                  next_before:
+                    type: [string, "null"]
+                    description: Pass as `before` to get the next page. Null when there are no more events.
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /events/stream:
+    get:
+      tags: [events]
+      summary: Live events as Server-Sent Events
+      description: |
+        Each SSE message has `id` set to the event ID, `event` set to the event type and
+        `data` set to the `Event` JSON. Reconnect with the `Last-Event-ID` header to resume
+        without gaps. The server sends a `ping` comment every 15 seconds.
+
+        Browsers cannot set headers on `EventSource`, so this endpoint also accepts the
+        admin token as the `token` query parameter.
+      operationId: streamEvents
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string }
+        - name: token
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /cost:
+    get:
+      tags: [cost]
+      summary: Spend over a time range, grouped
+      operationId: getCost
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: group_by
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [day, region, instance_type, workload]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CostReport" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /metrics:
+    get:
+      tags: [metrics]
+      summary: Time series for charts
+      operationId: getMetric
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/MetricName" }
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: step
+          in: query
+          description: Bucket size in seconds.
+          schema: { type: integer, minimum: 10, default: 60 }
+        - name: group_by
+          in: query
+          schema:
+            type: string
+            enum: [region, instance_type, workload, gateway]
+        - $ref: "#/components/parameters/Region"
+        - $ref: "#/components/parameters/Workload"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MetricSeries" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /settings:
+    get:
+      tags: [settings]
+      summary: Current settings
+      operationId: getSettings
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [settings]
+      summary: Replace settings
+      description: |
+        `version` must equal the current version, otherwise the server answers 409 with
+        code `version_conflict` and the client should reload. On success the version is
+        incremented and a `settings.changed` event is emitted.
+      operationId: putSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Settings" }
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /settings/history:
+    get:
+      tags: [settings]
+      summary: Past settings versions, newest first
+      operationId: listSettingsHistory
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SettingsRevision" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /tokens:
+    get:
+      tags: [tokens]
+      summary: List client tokens that gateways accept
+      operationId: listTokens
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Token" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [tokens]
+      summary: Create a client token
+      description: The secret is returned once and cannot be read again.
+      operationId: createToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenCreated" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /tokens/{id}:
+    delete:
+      tags: [tokens]
+      summary: Revoke a client token
+      operationId: revokeToken
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204":
+          description: Revoked
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /control:
+    get:
+      tags: [control]
+      summary: Whether automatic scaling is paused
+      operationId: getControl
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /control/pause:
+    post:
+      tags: [control]
+      summary: Freeze the fleet. No launches, no terminations, traffic keeps flowing
+      operationId: pause
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 200 }
+      responses:
+        "200":
+          description: Paused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /control/resume:
+    post:
+      tags: [control]
+      summary: Resume automatic scaling
+      operationId: resume
+      responses:
+        "200":
+          description: Resumed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /control/drain-all:
+    post:
+      tags: [control]
+      summary: Pause, then drain every instance
+      operationId: drainAll
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Confirm" }
+      responses:
+        "202":
+          description: Drain started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /control/terminate-all:
+    post:
+      tags: [control]
+      summary: Pause, then release every instance Gleaner launched
+      operationId: terminateAll
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Confirm" }
+      responses:
+        "202":
+          description: Termination requested
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlState" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /drivers:
+    get:
+      tags: [drivers]
+      summary: Cloud drivers enabled in the brain config, with their regions
+      operationId: listDrivers
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Driver" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /drivers/{driver}/regions/{region}/offerings:
+    get:
+      tags: [drivers]
+      summary: Instance types and current spot prices in one region
+      description: Used by the settings form to pick allowed instance types.
+      operationId: listOfferings
+      parameters:
+        - name: driver
+          in: path
+          required: true
+          schema: { type: string }
+        - name: region
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Offering" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    adminToken:
+      type: http
+      scheme: bearer
+      description: The admin token from the brain config file.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Region:
+      name: region
+      in: query
+      schema: { type: string }
+    Workload:
+      name: workload
+      in: query
+      schema: { type: string }
+    From:
+      name: from
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+    To:
+      name: to
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: |
+                Stable machine-readable code: `unauthorized`, `not_found`, `invalid_argument`,
+                `version_conflict`, `confirm_required`, `driver_error`, `internal`.
+            message: { type: string }
+
+    Overview:
+      type: object
+      required: [paused, instances, spend, workloads, alerts]
+      properties:
+        paused: { type: boolean }
+        instances:
+          type: object
+          required: [total, by_state]
+          properties:
+            total: { type: integer }
+            by_state:
+              type: object
+              description: Count per `InstanceState`, terminated excluded.
+              additionalProperties: { type: integer }
+        spend:
+          type: object
+          required: [currency, per_hour_now, today, this_month, month_end_projection]
+          properties:
+            currency: { type: string }
+            per_hour_now: { type: number }
+            today: { type: number }
+            this_month: { type: number }
+            month_end_projection: { type: number }
+            cap_per_hour: { type: [number, "null"] }
+            cap_per_day: { type: [number, "null"] }
+        workloads:
+          type: array
+          items:
+            type: object
+            required: [name, current_concurrency, target_concurrency]
+            properties:
+              name: { type: string }
+              current_concurrency: { type: integer }
+              target_concurrency: { type: integer }
+        alerts:
+          type: array
+          items: { $ref: "#/components/schemas/Alert" }
+
+    Alert:
+      type: object
+      required: [id, severity, kind, message, since]
+      properties:
+        id: { type: string }
+        severity: { type: string, enum: [warning, critical] }
+        kind:
+          type: string
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error]
+        message: { type: string }
+        since: { type: string, format: date-time }
+        gateway_id: { type: [string, "null"] }
+        instance_id: { type: [string, "null"] }
+
+    Gateway:
+      type: object
+      required: [id, driver, region, status, public_addr, private_addr, version, capacity, in_flight, workers]
+      properties:
+        id: { type: string }
+        driver: { type: string }
+        region: { type: string }
+        status: { type: string, enum: [online, lost] }
+        public_addr: { type: string, examples: ["116.62.213.60:17443"] }
+        private_addr: { type: string }
+        version: { type: string }
+        last_heartbeat_at: { type: [string, "null"], format: date-time }
+        capacity:
+          type: integer
+          description: Concurrency the ready workers behind this gateway can take.
+        in_flight: { type: integer }
+        workers:
+          type: object
+          required: [ready, draining, registering]
+          properties:
+            ready: { type: integer }
+            draining: { type: integer }
+            registering: { type: integer }
+
+    InstanceState:
+      type: string
+      description: |
+        launching: requested from the cloud, not booted yet.
+        registering: booted, not yet registered and healthy at its gateway.
+        ready: taking work.
+        draining: no new work, finishing in-flight work.
+        terminated: released.
+      enum: [launching, registering, ready, draining, terminated]
+
+    Instance:
+      type: object
+      required: [id, driver, region, zone, instance_type, cpu, memory_gib, arch, state, price_per_hour, currency, launched_at]
+      properties:
+        id: { type: string }
+        driver: { type: string }
+        region: { type: string }
+        zone: { type: string }
+        instance_type: { type: string }
+        cpu: { type: integer }
+        memory_gib: { type: number }
+        arch: { type: string, enum: [amd64, arm64] }
+        state: { $ref: "#/components/schemas/InstanceState" }
+        price_per_hour: { type: number }
+        currency: { type: string }
+        gateway_id: { type: [string, "null"] }
+        workload: { type: [string, "null"] }
+        replica: { type: [string, "null"], enum: [A, B, null] }
+        image_version: { type: [string, "null"] }
+        private_ip: { type: [string, "null"] }
+        launched_at: { type: string, format: date-time }
+        ready_at: { type: [string, "null"], format: date-time }
+        reclaim_notice_at: { type: [string, "null"], format: date-time }
+        terminated_at: { type: [string, "null"], format: date-time }
+        termination_reason:
+          type: [string, "null"]
+          enum: [reclaimed, drained, manual, register_timeout, rollout, budget, null]
+        throughput_per_s:
+          type: [number, "null"]
+          description: Completed requests per second over the last 5 minutes.
+        p95_ms:
+          type: [number, "null"]
+          description: p95 request time over the last 5 minutes.
+
+    WorkloadStatus:
+      type: object
+      required: [name, version, target_concurrency, current_concurrency, sla_p95_ms, replicas]
+      properties:
+        name: { type: string }
+        version: { type: string }
+        target_concurrency: { type: integer }
+        current_concurrency: { type: integer }
+        sla_p95_ms: { type: integer }
+        p95_ms: { type: [number, "null"] }
+        throughput_per_s: { type: [number, "null"] }
+        replicas:
+          type: array
+          items:
+            type: object
+            required: [replica, instances, concurrency, traffic_share]
+            properties:
+              replica: { type: string, enum: [A, B] }
+              region: { type: [string, "null"] }
+              instance_type: { type: [string, "null"] }
+              instances: { type: integer }
+              concurrency: { type: integer }
+              traffic_share:
+                type: number
+                minimum: 0
+                maximum: 1
+
+    Candidate:
+      type: object
+      required: [driver, region, instance_type, cpu, memory_gib, arch, spot_price, status]
+      properties:
+        driver: { type: string }
+        region: { type: string }
+        instance_type: { type: string }
+        cpu: { type: integer }
+        memory_gib: { type: number }
+        arch: { type: string, enum: [amd64, arm64] }
+        spot_price: { type: number }
+        stock: { type: [string, "null"], enum: [plenty, low, none, null] }
+        throughput_per_instance:
+          type: [number, "null"]
+          description: Measured requests per second per instance. Null until measured.
+        p95_ms: { type: [number, "null"] }
+        reclaims_per_day: { type: [number, "null"] }
+        region_weight: { type: number }
+        effective_cost:
+          type: [number, "null"]
+          description: Placement score from the cost formula. Lower is better. Null until measured.
+        status:
+          type: string
+          enum: [measured, benchmarking, unmeasured, excluded]
+        excluded_reason: { type: [string, "null"] }
+
+    Plan:
+      type: object
+      required: [generated_at, settings_version, currency, cost_per_hour, items]
+      properties:
+        generated_at: { type: string, format: date-time }
+        settings_version: { type: integer }
+        currency: { type: string }
+        cost_per_hour: { type: number }
+        feasible:
+          type: boolean
+          description: False when no placement meets the targets within the limits.
+        infeasible_reason: { type: [string, "null"] }
+        items:
+          type: array
+          items:
+            type: object
+            required: [workload, replica, driver, region, instance_type, current_count, desired_count, cost_per_hour]
+            properties:
+              workload: { type: string }
+              replica: { type: string, enum: [A, B] }
+              driver: { type: string }
+              region: { type: string }
+              instance_type: { type: string }
+              current_count: { type: integer }
+              desired_count: { type: integer }
+              cost_per_hour: { type: number }
+
+    EventType:
+      type: string
+      enum:
+        - instance.launched
+        - instance.registered
+        - instance.ready
+        - instance.reclaim_notice
+        - instance.draining
+        - instance.terminated
+        - instance.register_timeout
+        - instance.launch_failed
+        - recovery.completed
+        - gateway.online
+        - gateway.lost
+        - plan.changed
+        - budget.cap_hit
+        - settings.changed
+        - rollout.started
+        - rollout.completed
+        - control.paused
+        - control.resumed
+
+    Event:
+      type: object
+      required: [id, at, type, severity, message, data]
+      properties:
+        id:
+          type: string
+          description: Monotonic. Sorting by ID equals sorting by time.
+        at: { type: string, format: date-time }
+        type: { $ref: "#/components/schemas/EventType" }
+        severity: { type: string, enum: [info, warning, critical] }
+        region: { type: [string, "null"] }
+        workload: { type: [string, "null"] }
+        instance_id: { type: [string, "null"] }
+        gateway_id: { type: [string, "null"] }
+        message:
+          type: string
+          description: One English sentence for display.
+        data:
+          anyOf:
+            - $ref: "#/components/schemas/Recovery"
+            - type: object
+          description: |
+            Type-specific fields. For `recovery.completed` it is a `Recovery`.
+            Other types may add fields over time; clients must ignore unknown ones.
+
+    Recovery:
+      type: object
+      description: One reclaim, from notice to a replacement taking work.
+      required: [reclaimed_instance_id, notice_at, recovery_seconds]
+      properties:
+        reclaimed_instance_id: { type: string }
+        replacement_instance_id: { type: [string, "null"] }
+        notice_at: { type: string, format: date-time }
+        drained_at: { type: [string, "null"], format: date-time }
+        replacement_ready_at: { type: [string, "null"], format: date-time }
+        recovery_seconds:
+          type: number
+          description: From notice to the replacement being ready.
+        failed_requests:
+          type: integer
+          description: Requests that failed on the reclaimed instance and had to be retried.
+
+    CostReport:
+      type: object
+      required: [currency, from, to, total, rows]
+      properties:
+        currency: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        total: { type: number }
+        month_end_projection: { type: number }
+        rows:
+          type: array
+          items:
+            type: object
+            required: [key, amount, instance_hours]
+            properties:
+              key:
+                type: string
+                description: A date (YYYY-MM-DD), region, instance type or workload, by `group_by`.
+              amount: { type: number }
+              instance_hours: { type: number }
+
+    MetricName:
+      type: string
+      description: |
+        capacity: ready concurrency.
+        in_flight: requests in progress.
+        throughput: completed requests per second.
+        p95_ms: p95 request time.
+        error_rate: failed requests / all requests.
+        instances: instance count, terminated excluded.
+        spend_per_hour: current hourly spend.
+        reclaims: reclaim notices per bucket.
+        recovery_seconds: average recovery time of reclaims in the bucket.
+      enum: [capacity, in_flight, throughput, p95_ms, error_rate, instances, spend_per_hour, reclaims, recovery_seconds]
+
+    MetricSeries:
+      type: object
+      required: [name, unit, step, series]
+      properties:
+        name: { $ref: "#/components/schemas/MetricName" }
+        unit: { type: string, examples: [req/s, ms, CNY/h, count] }
+        step: { type: integer }
+        series:
+          type: array
+          items:
+            type: object
+            required: [labels, points]
+            properties:
+              labels:
+                type: object
+                description: Empty when not grouped, otherwise the group key, for example {"region":"cn-hangzhou"}.
+                additionalProperties: { type: string }
+              points:
+                type: array
+                description: "[unix seconds, value] pairs. Value is null for buckets without data."
+                items:
+                  type: array
+                  prefixItems:
+                    - { type: integer }
+                    - { type: [number, "null"] }
+                  minItems: 2
+                  maxItems: 2
+
+    Settings:
+      description: Everything an operator can change at runtime. Cloud credentials are not part of it.
+      allOf:
+        - $ref: "#/components/schemas/SettingsBody"
+        - type: object
+          required: [version]
+          properties:
+            version: { type: integer }
+
+    SettingsBody:
+      type: object
+      required: [regions, budget, placement, workloads, images, gateway]
+      properties:
+        regions:
+          type: array
+          items: { $ref: "#/components/schemas/RegionSettings" }
+        budget: { $ref: "#/components/schemas/BudgetSettings" }
+        placement: { $ref: "#/components/schemas/PlacementSettings" }
+        workloads:
+          type: array
+          items: { $ref: "#/components/schemas/WorkloadSettings" }
+        images:
+          type: array
+          items: { $ref: "#/components/schemas/ImageSettings" }
+        gateway: { $ref: "#/components/schemas/GatewaySettings" }
+
+    RegionSettings:
+      type: object
+      required: [driver, region, enabled, preference_weight, max_instances, instance_types]
+      properties:
+        driver: { type: string }
+        region: { type: string }
+        enabled: { type: boolean }
+        preference_weight:
+          type: number
+          exclusiveMinimum: 0
+          description: Above 1 favors the region, below 1 avoids it.
+        max_instances: { type: integer, minimum: 0 }
+        instance_types:
+          type: array
+          description: Allowed instance types. Empty means every type the driver offers.
+          items: { type: string }
+        max_spot_price:
+          type: [number, "null"]
+          description: Bid cap per instance-hour. Null follows the market price.
+
+    BudgetSettings:
+      type: object
+      required: [currency, max_per_hour, max_per_day, register_timeout_minutes]
+      properties:
+        currency: { type: string }
+        max_per_hour: { type: number, minimum: 0 }
+        max_per_day: { type: number, minimum: 0 }
+        register_timeout_minutes:
+          type: integer
+          minimum: 1
+          description: Instances that have not registered within this time after launch are released.
+
+    PlacementSettings:
+      type: object
+      required: [optimizer, stability_weight, benchmark_minutes]
+      properties:
+        optimizer:
+          type: string
+          description: Name of a registered optimizer.
+          examples: [cost]
+        stability_weight:
+          type: number
+          minimum: 0
+          description: How much a high reclaim rate raises effective cost.
+        benchmark_minutes:
+          type: integer
+          minimum: 1
+          description: How long a new (region, instance type) runs before it gets real traffic.
+
+    WorkloadSettings:
+      type: object
+      required: [name, kind, image, version, health_check, concurrency_per_core, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
+        kind:
+          type: string
+          description: Name of a registered workload implementation.
+          examples: [container]
+        image: { type: string }
+        version: { type: string }
+        health_check:
+          type: object
+          required: [path, port, interval_seconds]
+          properties:
+            path: { type: string, examples: [/healthz] }
+            port: { type: integer }
+            interval_seconds: { type: integer, minimum: 1 }
+        concurrency_per_core: { type: integer, minimum: 1 }
+        target_concurrency: { type: integer, minimum: 0 }
+        sla_p95_ms: { type: integer, minimum: 1 }
+        replica_b_peak_share:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Share of peak concurrency replica B must carry alone while A recovers.
+
+    ImageSettings:
+      type: object
+      required: [driver, region, image_id, version]
+      properties:
+        driver: { type: string }
+        region: { type: string }
+        image_id: { type: string }
+        version:
+          type: string
+          description: Changing it starts a rollout that replaces every instance on an older version.
+
+    GatewaySettings:
+      type: object
+      required: [relay_cache_allowlist]
+      properties:
+        relay_cache_allowlist:
+          type: array
+          description: URL prefixes whose responses may be cached by content hash in relay mode.
+          items: { type: string }
+
+    SettingsRevision:
+      type: object
+      required: [version, at, changed_by, changes]
+      properties:
+        version: { type: integer }
+        at: { type: string, format: date-time }
+        changed_by: { type: string }
+        changes:
+          type: array
+          items:
+            type: object
+            required: [path]
+            properties:
+              path:
+                type: string
+                description: JSON Pointer into Settings, for example /budget/max_per_hour.
+              old: {}
+              new: {}
+
+    Token:
+      type: object
+      required: [id, name, prefix, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix:
+          type: string
+          description: First characters of the secret, to tell tokens apart.
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+
+    TokenCreated:
+      allOf:
+        - $ref: "#/components/schemas/Token"
+        - type: object
+          required: [secret]
+          properties:
+            secret: { type: string }
+
+    ControlState:
+      type: object
+      required: [paused]
+      properties:
+        paused: { type: boolean }
+        paused_at: { type: [string, "null"], format: date-time }
+        paused_reason: { type: [string, "null"] }
+
+    Confirm:
+      type: object
+      required: [confirm]
+      properties:
+        confirm:
+          type: string
+          description: Must repeat the action name, `drain-all` or `terminate-all`. Otherwise the server answers 400 with code `confirm_required`.
+
+    Driver:
+      type: object
+      required: [name, regions]
+      properties:
+        name: { type: string }
+        regions:
+          type: array
+          items: { type: string }
+
+    Offering:
+      type: object
+      required: [region, zone, instance_type, cpu, memory_gib, arch, price_per_hour, currency]
+      properties:
+        region: { type: string }
+        zone: { type: string }
+        instance_type: { type: string }
+        cpu: { type: integer }
+        memory_gib: { type: number }
+        arch: { type: string, enum: [amd64, arm64] }
+        price_per_hour: { type: number }
+        currency: { type: string }
