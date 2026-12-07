@@ -54,6 +54,108 @@ type RegisterRequest struct {
 	HealthIntervalSeconds int    `json:"health_interval_seconds"`
 	// 这台能同时接的请求数
 	Capacity int `json:"capacity"`
+	// 整机负载, 没采到时为 nil
+	Load *MachineLoad `json:"load,omitempty"`
+}
+
+/**
+ * MachineLoad 是 agent 采的整机 CPU 和内存占用。
+ */
+type MachineLoad struct {
+	// 最近一段的 CPU 占用, 0 到 100, 所有核平均
+	CPUPercent     float64 `json:"cpu_percent"`
+	MemoryUsedGiB  float64 `json:"memory_used_gib"`
+	MemoryTotalGiB float64 `json:"memory_total_gib"`
+}
+
+// LatencyBucketsMs 是请求耗时直方图每一格的上界, 直方图比它多一格放更慢的
+var LatencyBucketsMs = []float64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 60000, 120000}
+
+/**
+ * Traffic 是一段时间里转发的请求统计。
+ */
+type Traffic struct {
+	Requests int `json:"requests"`
+	// 没拿到 worker 的响应, 或者 worker 回了 5xx
+	Failures int `json:"failures"`
+	// 按 LatencyBucketsMs 分格的请求数
+	Latency []int `json:"latency"`
+}
+
+/**
+ * Add 把另一段统计并进来。
+ */
+func (t *Traffic) Add(o Traffic) {
+	t.Requests += o.Requests
+	t.Failures += o.Failures
+	if len(t.Latency) == 0 {
+		t.Latency = make([]int, len(LatencyBucketsMs)+1)
+	}
+	for i, n := range o.Latency {
+		t.Latency[i] += n
+	}
+}
+
+/**
+ * Observe 记一次请求。
+ */
+func (t *Traffic) Observe(ms float64, failed bool) {
+	if len(t.Latency) == 0 {
+		t.Latency = make([]int, len(LatencyBucketsMs)+1)
+	}
+	t.Requests++
+	if failed {
+		t.Failures++
+	}
+
+	i := 0
+	for i < len(LatencyBucketsMs) && ms > LatencyBucketsMs[i] {
+		i++
+	}
+	t.Latency[i]++
+}
+
+/**
+ * Quantile 按直方图估算分位数, 在格内线性插值, 没有请求时返回 false。
+ */
+func (t *Traffic) Quantile(q float64) (float64, bool) {
+	if t.Requests == 0 || len(t.Latency) == 0 {
+		return 0, false
+	}
+
+	rank := q * float64(t.Requests)
+	seen := 0.0
+	for i, n := range t.Latency {
+		if n == 0 {
+			continue
+		}
+		if seen+float64(n) < rank {
+			seen += float64(n)
+			continue
+		}
+
+		lower := 0.0
+		if i > 0 {
+			lower = LatencyBucketsMs[i-1]
+		}
+		// 最后一格没有上界, 报下界
+		if i == len(LatencyBucketsMs) {
+			return lower, true
+		}
+		upper := LatencyBucketsMs[i]
+		return lower + (upper-lower)*(rank-seen)/float64(n), true
+	}
+	return LatencyBucketsMs[len(LatencyBucketsMs)-1], true
+}
+
+/**
+ * WorkloadTraffic 是 gateway 上一个服务在一次心跳间隔里的统计。
+ */
+type WorkloadTraffic struct {
+	Workload string  `json:"workload"`
+	Traffic  Traffic `json:"traffic"`
+	// 等到超时也没有空 slot 的请求
+	Rejected int `json:"rejected"`
 }
 
 /**
@@ -96,6 +198,11 @@ type WorkerReport struct {
 	ReclaimNoticeAt *time.Time `json:"reclaim_notice_at,omitempty"`
 	// 通知里说的回收时间点
 	ReclaimAt *time.Time `json:"reclaim_at,omitempty"`
+	// 占着 slot 的 affinity 数, 也算在 InFlight 里
+	Sessions int          `json:"sessions"`
+	Load     *MachineLoad `json:"load,omitempty"`
+	// 上次心跳以来转给这台的请求
+	Traffic Traffic `json:"traffic"`
 }
 
 /**
@@ -109,6 +216,10 @@ type GatewayHeartbeat struct {
 	PrivateAddr string         `json:"private_addr"`
 	Version     string         `json:"version"`
 	Workers     []WorkerReport `json:"workers"`
+	// 客户端入口证书的指纹
+	CertSHA256 string `json:"cert_sha256"`
+	// 上次心跳以来每个服务的统计
+	Traffic []WorkloadTraffic `json:"traffic"`
 }
 
 /**
@@ -150,6 +261,8 @@ type EnrollResponse struct {
 type HeartbeatResponse struct {
 	// 要排空的实例
 	Drain []string `json:"drain"`
+	// 允许调数据面的客户端 key 的 SHA-256
+	ClientKeys []string `json:"client_keys"`
 }
 
 /**

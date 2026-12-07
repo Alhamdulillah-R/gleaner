@@ -3,11 +3,14 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -37,6 +40,11 @@ type Config struct {
 	PrivateAddr string `json:"private_addr"`
 	// 客户端连的公网地址
 	PublicAddr string `json:"public_addr"`
+	// 客户端入口的监听地址, 不填就是 public_addr 的端口
+	PublicListen string `json:"public_listen"`
+	// 客户端入口的证书和私钥, 文件不在就生成一张自签的
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
 }
 
 /**
@@ -68,6 +76,13 @@ func (cfg *Config) Validate() error {
 	if cfg.ID == "" || cfg.Driver == "" || cfg.Region == "" || cfg.Brain == "" || cfg.PrivateListen == "" || cfg.PrivateAddr == "" || cfg.PublicAddr == "" {
 		return errors.New("gateway: config needs id, driver, region, brain, private_listen, private_addr and public_addr")
 	}
+	if cfg.CertFile == "" || cfg.KeyFile == "" {
+		return errors.New("gateway: config needs cert_file and key_file for the client endpoint")
+	}
+	_, _, err := net.SplitHostPort(cfg.PublicAddr)
+	if err != nil {
+		return fmt.Errorf("gateway: public_addr %q: %w", cfg.PublicAddr, err)
+	}
 	if len(cfg.Secret) < 16 {
 		return errors.New("gateway: config needs a secret of at least 16 characters")
 	}
@@ -87,6 +102,11 @@ type worker struct {
 	failures  int
 	// 进入 drained / failed 的时间, 报给 brain 一段时间后删掉
 	finishedAt time.Time
+	// 占着 slot 的 affinity 数和没有 affinity 的在途请求数
+	sessions int
+	loose    int
+	// 上次心跳以来的请求统计
+	traffic wire.Traffic
 }
 
 /**
@@ -99,12 +119,25 @@ type Gateway struct {
 	// 心跳用, 自签证书时按指纹校验
 	brainClient *http.Client
 
+	// 转发给 worker 用
+	upstream *http.Client
+
 	mu      sync.Mutex
 	workers map[string]*worker
 	// 已用过的注册 nonce 对应的实例
 	nonces map[string]string
 	// 已排空或失败的实例, 不再接受注册
 	finished map[string]bool
+
+	sessions map[sessionKey]*session
+	// 有 slot 空出来时关掉换新的, 等 slot 的请求在上面等
+	freed chan struct{}
+	// 上次心跳以来每个服务的统计和等不到 slot 的请求数
+	traffic  map[string]wire.Traffic
+	rejected map[string]int
+	// brain 下发的客户端 key 的 SHA-256, 第一次心跳成功前是 nil
+	clientKeys map[string]bool
+	certSHA256 string
 }
 
 func New(cfg *Config) *Gateway {
@@ -117,16 +150,38 @@ func New(cfg *Config) *Gateway {
 		cfg:         cfg,
 		client:      &http.Client{Timeout: 5 * time.Second},
 		brainClient: brainClient,
+		upstream:    newUpstream(),
 		workers:     map[string]*worker{},
 		nonces:      map[string]string{},
 		finished:    map[string]bool{},
+		sessions:    map[sessionKey]*session{},
+		freed:       make(chan struct{}),
+		traffic:     map[string]wire.Traffic{},
+		rejected:    map[string]int{},
 	}
 }
 
 /**
- * Run 起 agent 接口、健康检查和心跳, ctx 结束时退出。
+ * Run 起 agent 接口、客户端入口、健康检查和心跳, ctx 结束时退出。
  */
 func (g *Gateway) Run(ctx context.Context) error {
+	cert, err := g.loadCert()
+	if err != nil {
+		return err
+	}
+	if g.cfg.PublicListen == "" {
+		_, port, _ := net.SplitHostPort(g.cfg.PublicAddr)
+		g.cfg.PublicListen = ":" + port
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	dataErr := make(chan error, 1)
+	go func() {
+		dataErr <- g.serveData(ctx, cert)
+	}()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/v1/register", g.handleRegister)
 	mux.HandleFunc("POST /agent/v1/reclaim", g.handleReclaim)
@@ -159,6 +214,12 @@ loop:
 		case err := <-serveErr:
 			runErr = fmt.Errorf("gateway: agent endpoint: %w", err)
 			break loop
+		case err := <-dataErr:
+			runErr = err
+			if runErr == nil {
+				runErr = errors.New("gateway: client endpoint stopped")
+			}
+			break loop
 		case <-checkTicker.C:
 			g.checkHealth(ctx)
 		case <-heartbeatTicker.C:
@@ -169,7 +230,8 @@ loop:
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err := server.Shutdown(shutdownCtx)
+	cancel()
+	err = server.Shutdown(shutdownCtx)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		runErr = errors.Join(runErr, fmt.Errorf("gateway: shutdown: %w", err))
 	}
@@ -229,6 +291,7 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 	wk.report.Version = req.Version
 	wk.report.Addr = req.Addr
 	wk.report.Capacity = req.Capacity
+	wk.report.Load = req.Load
 	wk.interval = time.Duration(req.HealthIntervalSeconds) * time.Second
 	wk.url = "http://" + req.Addr + req.HealthPath
 
@@ -293,6 +356,7 @@ func (g *Gateway) checkHealth(ctx context.Context) {
 	var due []probe
 
 	g.mu.Lock()
+	g.expireSessions(now)
 	for id, wk := range g.workers {
 		// 报给 brain 一分钟后删掉
 		if !wk.finishedAt.IsZero() && now.Sub(wk.finishedAt) > time.Minute {
@@ -300,7 +364,7 @@ func (g *Gateway) checkHealth(ctx context.Context) {
 			continue
 		}
 
-		// 数据面接上前没有在途请求, 排空立即完成
+		// 在途请求和 affinity 都走完才算排空
 		if wk.report.State == wire.WorkerDraining && wk.report.InFlight == 0 {
 			wk.report.State = wire.WorkerDrained
 			wk.finishedAt = now
@@ -340,6 +404,7 @@ func (g *Gateway) applyProbe(wk *worker, healthy bool) {
 			wk.report.State = wire.WorkerReady
 			wk.report.ReadyAt = &now
 			wk.failures = 0
+			g.wake()
 			log.Printf("[Info] gateway: %s is healthy, taking work", wk.report.InstanceID)
 		}
 
@@ -389,11 +454,33 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 		PrivateAddr: g.cfg.PrivateAddr,
 		Version:     "dev",
 		Workers:     []wire.WorkerReport{},
+		CertSHA256:  g.certSHA256,
+		Traffic:     []wire.WorkloadTraffic{},
 	}
 	for _, wk := range g.workers {
-		hb.Workers = append(hb.Workers, wk.report)
+		report := wk.report
+		report.Traffic = wk.traffic
+		wk.traffic = wire.Traffic{}
+		hb.Workers = append(hb.Workers, report)
 	}
+	for name, t := range g.traffic {
+		hb.Traffic = append(hb.Traffic, wire.WorkloadTraffic{Workload: name, Traffic: t, Rejected: g.rejected[name]})
+	}
+	for name, n := range g.rejected {
+		if _, ok := g.traffic[name]; !ok {
+			hb.Traffic = append(hb.Traffic, wire.WorkloadTraffic{Workload: name, Rejected: n})
+		}
+	}
+	g.traffic = map[string]wire.Traffic{}
+	g.rejected = map[string]int{}
 	g.mu.Unlock()
+
+	sent := false
+	defer func() {
+		if !sent {
+			g.restoreTraffic(hb)
+		}
+	}()
 
 	body, err := json.Marshal(hb)
 	if err != nil {
@@ -429,6 +516,8 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 		return
 	}
 
+	sent = true
+
 	var out wire.HeartbeatResponse
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	if err != nil {
@@ -439,6 +528,11 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	g.clientKeys = map[string]bool{}
+	for _, k := range out.ClientKeys {
+		g.clientKeys[k] = true
+	}
+
 	for _, id := range out.Drain {
 		wk, ok := g.workers[id]
 		if ok {
@@ -446,4 +540,47 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 			g.drain(wk)
 		}
 	}
+}
+
+/**
+ * restoreTraffic 心跳没送到时把统计放回去, 下次一起报。
+ */
+func (g *Gateway) restoreTraffic(hb wire.GatewayHeartbeat) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for _, r := range hb.Workers {
+		wk, ok := g.workers[r.InstanceID]
+		if ok {
+			wk.traffic.Add(r.Traffic)
+		}
+	}
+	for _, wt := range hb.Traffic {
+		t := g.traffic[wt.Workload]
+		t.Add(wt.Traffic)
+		g.traffic[wt.Workload] = t
+		g.rejected[wt.Workload] += wt.Rejected
+	}
+}
+
+/**
+ * loadCert 读客户端入口的证书, 文件不在就按 public_addr 生成一张自签的。
+ */
+func (g *Gateway) loadCert() (tls.Certificate, error) {
+	_, err := os.Stat(g.cfg.CertFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		host, _, _ := net.SplitHostPort(g.cfg.PublicAddr)
+		fingerprint, err := certs.Generate([]string{host, certs.GatewayName}, g.cfg.CertFile, g.cfg.KeyFile)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		log.Printf("[Info] gateway: generated a certificate for %s, sha256 %s", host, fingerprint)
+	}
+
+	cert, err := tls.LoadX509KeyPair(g.cfg.CertFile, g.cfg.KeyFile)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("gateway: load certificate: %w", err)
+	}
+	g.certSHA256 = certs.Fingerprint(cert.Certificate[0])
+	return cert, nil
 }

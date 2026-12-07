@@ -26,7 +26,7 @@ type Container struct{}
 /**
  * Start 起容器, 镜像要已经在本机, 不在开机时拉。
  */
-func (Container) Start(ctx context.Context, spec workload.Spec, cores int) (workload.Running, error) {
+func (Container) Start(ctx context.Context, spec workload.Spec, cores, slots int) (workload.Running, error) {
 	if runtime.GOOS != "linux" {
 		return nil, fmt.Errorf("container: needs linux, running on %s", runtime.GOOS)
 	}
@@ -61,6 +61,7 @@ func (Container) Start(ctx context.Context, spec workload.Spec, cores int) (work
 		"-p", fmt.Sprintf("%d:%d", spec.Port, spec.Port),
 		"-e", "PORT=" + strconv.Itoa(spec.Port),
 		"-e", "GLEANER_CORES=" + strconv.Itoa(cores),
+		"-e", "GLEANER_SLOTS=" + strconv.Itoa(slots),
 		spec.Image,
 	}
 

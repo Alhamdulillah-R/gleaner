@@ -60,7 +60,7 @@ func Run(ctx context.Context, driver string) error {
 		return fmt.Errorf("agent: user data gives %d slots, need at least 1", ud.Slots)
 	}
 
-	running, err := w.Start(ctx, ud.Workload, cores)
+	running, err := w.Start(ctx, ud.Workload, cores, ud.Slots)
 	if err != nil {
 		return err
 	}
@@ -96,6 +96,13 @@ func Run(ctx context.Context, driver string) error {
 
 	log.Printf("[Info] agent %s: %s %s on %s with %d cores, gateway %s", id, ud.Workload.Name, ud.Workload.Version, register.Addr, cores, ud.Gateway)
 
+	// 每次重注册带上这段时间的整机负载
+	var meter loadMeter
+	_, err = meter.sample()
+	if err != nil {
+		log.Printf("[Warning] %v", err)
+	}
+
 	// 先注册, 之后定时重注册, gateway 重启后能找回这台
 	err = post(ctx, client, ud.Gateway, "/agent/v1/register", register)
 	if err != nil {
@@ -114,7 +121,13 @@ func Run(ctx context.Context, driver string) error {
 			return fmt.Errorf("agent: workload exited: %w", err)
 
 		case <-ticker.C:
-			err := post(ctx, client, ud.Gateway, "/agent/v1/register", register)
+			load, err := meter.sample()
+			if err != nil {
+				log.Printf("[Warning] %v", err)
+			}
+			register.Load = load
+
+			err = post(ctx, client, ud.Gateway, "/agent/v1/register", register)
 			if err != nil {
 				log.Printf("[Warning] agent: register: %v", err)
 			}

@@ -28,16 +28,20 @@ type Brain struct {
 	subsMu sync.Mutex
 	subs   map[chan Event]struct{}
 
-	mu         sync.Mutex
-	settings   Settings
-	control    ControlState
-	instances  map[string]*tracked
-	gateways   map[string]*gatewayState
-	plan       optimizer.Plan
-	planAt     time.Time
-	recoveries []*pendingRecovery
-	rollout    bool
-	alerts     map[string]Alert
+	mu        sync.Mutex
+	settings  Settings
+	control   ControlState
+	instances map[string]*tracked
+	gateways  map[string]*gatewayState
+	// 上次采样以来的数据面统计, 按服务和按实例
+	traffic         map[trafficKey]*trafficWindow
+	instanceTraffic map[string]*wire.Traffic
+	lastSampleAt    time.Time
+	plan            optimizer.Plan
+	planAt          time.Time
+	recoveries      []*pendingRecovery
+	rollout         bool
+	alerts          map[string]Alert
 	// brain 开出来的 gateway, 按 gateway ID
 	managed    map[string]*managedGateway
 	regionJobs map[string]*regionJob
@@ -72,6 +76,20 @@ type gatewayState struct {
 	workers       map[string]wire.WorkerReport
 }
 
+type trafficKey struct {
+	region   string
+	workload string
+	gateway  string
+}
+
+/**
+ * trafficWindow 是上次采样以来一个服务在一个 gateway 上的请求统计。
+ */
+type trafficWindow struct {
+	traffic  wire.Traffic
+	rejected int
+}
+
 type pendingRecovery struct {
 	Recovery
 	workload string
@@ -89,15 +107,18 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 	}
 
 	b := &Brain{
-		cfg:        cfg,
-		store:      st,
-		providers:  map[string]cloud.Provider{},
-		subs:       map[chan Event]struct{}{},
-		instances:  map[string]*tracked{},
-		gateways:   map[string]*gatewayState{},
-		alerts:     map[string]Alert{},
-		managed:    map[string]*managedGateway{},
-		regionJobs: map[string]*regionJob{},
+		cfg:             cfg,
+		store:           st,
+		providers:       map[string]cloud.Provider{},
+		subs:            map[chan Event]struct{}{},
+		instances:       map[string]*tracked{},
+		gateways:        map[string]*gatewayState{},
+		traffic:         map[trafficKey]*trafficWindow{},
+		instanceTraffic: map[string]*wire.Traffic{},
+		lastSampleAt:    time.Now(),
+		alerts:          map[string]Alert{},
+		managed:         map[string]*managedGateway{},
+		regionJobs:      map[string]*regionJob{},
 
 		launchBackoff: map[string]*launchBackoff{},
 		markets:       map[string]*market{},

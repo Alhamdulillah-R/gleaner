@@ -79,6 +79,8 @@ func RunManaged(ctx context.Context, driver, stateDir string) error {
 		PrivateListen:   identity.PrivateAddr,
 		PrivateAddr:     identity.PrivateAddr,
 		PublicAddr:      identity.PublicAddr,
+		CertFile:        filepath.Join(stateDir, "gateway.crt"),
+		KeyFile:         filepath.Join(stateDir, "gateway.key"),
 	}
 	err = cfg.Validate()
 	if err != nil {

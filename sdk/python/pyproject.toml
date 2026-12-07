@@ -1,0 +1,18 @@
+[project]
+name = "gleaner-client"
+version = "0.1.0"
+description = "Python client for calling services through a Gleaner gateway"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "grpcio>=1.86.0",
+    "protobuf>=7.35.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "gleaner"

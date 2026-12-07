@@ -127,7 +127,14 @@ func (b *Brain) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keys, err := b.store.tokenHashes(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+
 	resp, terminates := b.heartbeat(hb)
+	resp.ClientKeys = keys
 	if len(terminates) > 0 {
 		go func() {
 			for _, a := range terminates {
@@ -714,8 +721,8 @@ func (b *Brain) handleGetMetric(w http.ResponseWriter, r *http.Request) {
 	}
 
 	groupBy := q.Get("group_by")
-	if groupBy != "" && !slices.Contains([]string{"region", "instance_type", "workload", "gateway"}, groupBy) {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "group_by must be one of region, instance_type, workload, gateway")
+	if groupBy != "" && !slices.Contains([]string{"region", "instance_type", "workload", "gateway", "instance"}, groupBy) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "group_by must be one of region, instance_type, workload, gateway, instance")
 		return
 	}
 

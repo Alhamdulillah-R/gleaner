@@ -22,9 +22,9 @@ func init() {
 type Process struct{}
 
 /**
- * Start 挑一个空闲端口, 通过 PORT 和 GLEANER_CORES 交给子进程。
+ * Start 挑一个空闲端口, 通过 PORT、GLEANER_CORES 和 GLEANER_SLOTS 交给子进程。
  */
-func (Process) Start(ctx context.Context, spec workload.Spec, cores int) (workload.Running, error) {
+func (Process) Start(ctx context.Context, spec workload.Spec, cores, slots int) (workload.Running, error) {
 	if len(spec.Command) == 0 {
 		return nil, fmt.Errorf("process: workload %s has no command", spec.Name)
 	}
@@ -44,6 +44,7 @@ func (Process) Start(ctx context.Context, spec workload.Spec, cores int) (worklo
 		os.Environ(),
 		"PORT="+strconv.Itoa(port),
 		"GLEANER_CORES="+strconv.Itoa(cores),
+		"GLEANER_SLOTS="+strconv.Itoa(slots),
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

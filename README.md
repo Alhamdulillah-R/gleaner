@@ -6,9 +6,8 @@ Gleaner runs stateless services on spot instances across regions and machine typ
 It picks the cheapest placement that still meets your throughput and latency targets,
 drains workers when the cloud reclaims them, and launches replacements automatically.
 
-> **Status: pre-alpha.** The control plane (brain, gateway, agent) runs end to end with the
-> `local` driver. The request data plane and the `alicloud` driver are in progress. No
-> release yet.
+> **Status: pre-alpha.** The control plane (brain, gateway, agent), the gRPC data plane and
+> the Python client run end to end with the `local` and `alicloud` drivers. No release yet.
 
 ## Try it locally
 
@@ -197,18 +196,55 @@ images the same way; otherwise you provide the image too.
 1. **The control plane is not on the data path.** Requests go client → gateway → worker.
    If the brain is down, nothing is replaced, but traffic keeps flowing to existing capacity.
 2. **Reclaim means drain, not drop.** On notice the gateway stops sending new work to the
-   worker and lets in-flight work finish. Requests that do not finish are retried by the
-   client on another gateway, so requests must be retryable.
-3. **Boot fast.** Workers boot from a custom image with the service image already loaded.
+   worker and lets in-flight work and open sticky sessions finish.
+3. **Nothing is sent twice.** Neither the gateway nor the client SDK retries a request
+   that may have reached a worker. Whether to start over is the caller's decision.
+4. **Boot fast.** Workers boot from a custom image with the service image already loaded.
    Nothing is pulled at startup.
-4. **One core for the system.** The agent pins the service to cores `1..N-1` with
+5. **One core for the system.** The agent pins the service to cores `1..N-1` with
    `--cpuset-cpus` and leaves 1 GiB of memory unallocated. A saturated service then cannot
    starve the reclaim watcher, and an OOM never selects the agent.
-5. **Hard spending limits.** Maximum instances per region and maximum spend per hour are
+6. **Hard spending limits.** Maximum instances per region and maximum spend per hour are
    enforced by the brain. Any instance carrying the Gleaner tag that has not registered
    within a configured time after boot is terminated.
-6. **No canary.** Heartbeats carry the image version. A new version means a new image,
+7. **No canary.** Heartbeats carry the image version. A new version means a new image,
    and the brain replaces every worker still on the old one.
+
+## Calling services
+
+Clients call a gateway over gRPC with TLS on its public port (17620). One call carries one
+HTTP request, which the gateway hands to a worker over the private network as it is, so
+services keep speaking plain HTTP. The [Python client](sdk/python) looks like `requests`:
+
+```python
+import gleaner
+
+s = gleaner.Session("203.0.113.10:17620", workload="solver", token="glc_...", cert_sha256="9f2c...")
+r = s.post("/solve", json={"x": 1}, timeout=30)
+```
+
+- **Tokens** are created with `POST /api/v1/tokens`; the brain hands their hashes to every
+  gateway with each heartbeat. The gateway's certificate is self-signed on first start and
+  its fingerprint is in `GET /api/v1/gateways`; clients pin it.
+- **Slots.** Each worker takes as many requests at once as it has slots. A new request goes
+  to the ready worker with the lowest share of slots in use. When every slot is taken it
+  waits at the gateway, and fails with `RESOURCE_EXHAUSTED` shortly before its deadline,
+  without having been sent anywhere.
+- **Sticky sessions.** Calls with the same `affinity` key go to the same worker, for
+  protocols whose state lives in one process. The first call takes a slot, held until the
+  client releases it or two minutes pass without a call. If that worker is gone, the call
+  fails with `FAILED_PRECONDITION`.
+- **Failures are never hidden.** A response from the service, 5xx included, is returned as
+  is. If the worker cannot be reached or does not answer, the call fails with
+  `UNAVAILABLE` or `DEADLINE_EXCEEDED`. The gateway opens a new connection for every
+  request, so the Go HTTP client never replays one on a broken keep-alive connection.
+- **Metrics.** Gateways report per-workload request counts, failures, rejections and a
+  latency histogram with each heartbeat; agents report machine CPU and memory every 15
+  seconds. The brain stores them per minute as `throughput`, `p95_ms`, `error_rate`,
+  `rejected`, `cpu_percent` and `memory_used_gib` in `GET /api/v1/metrics`, so you can see
+  whether `cpu_per_slot` and `memory_gib_per_slot` fit the service.
+
+Bodies are gzip compressed on the wire and may be up to 64 MiB each way.
 
 ## Placement
 
@@ -348,11 +384,13 @@ never scales a running service to zero because the full target is out of reach.
 ### Workload
 
 A workload kind knows how to start the service on a worker. The agent gives it the cores
-left after reserving one for the system; the gateway health-checks the service over HTTP.
+left after reserving one for the system and the number of slots the machine has, as
+`GLEANER_CORES` and `GLEANER_SLOTS` in the service's environment; the gateway
+health-checks the service over HTTP.
 
 ```go
 type Workload interface {
-    Start(ctx context.Context, spec Spec, cores int) (Running, error)
+    Start(ctx context.Context, spec Spec, cores, slots int) (Running, error)
 }
 ```
 

@@ -19,6 +19,9 @@ import (
 	"time"
 )
 
+// GatewayName 写进 gateway 证书的 SAN, 客户端按 IP 连时用它校验主机名
+const GatewayName = "gleaner-gateway"
+
 /**
  * Generate 生成一张自签证书, hosts 里的 IP 和域名都写进 SAN, 返回证书指纹。
  */
@@ -43,8 +46,11 @@ func Generate(hosts []string, certPath, keyPath string) (string, error) {
 		Subject:      pkix.Name{CommonName: hosts[0]},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.AddDate(10, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		// 自签证书要当信任根用, grpc 的 Python 客户端只认 CA 证书
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
 	}
 	for _, h := range hosts {
 		ip := net.ParseIP(h)

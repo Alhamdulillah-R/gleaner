@@ -40,8 +40,8 @@ type Running interface {
  * Workload 在 worker 上把服务起起来, 每种运行方式一个实现。
  */
 type Workload interface {
-	// cores 是可以给服务用的核数
-	Start(ctx context.Context, spec Spec, cores int) (Running, error)
+	// cores 是可以给服务用的核数, slots 是这台要同时接的请求数
+	Start(ctx context.Context, spec Spec, cores, slots int) (Running, error)
 }
 
 var (

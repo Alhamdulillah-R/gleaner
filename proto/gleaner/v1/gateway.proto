@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package gleaner.v1;
+
+option go_package = "github.com/Alhamdulillah-R/gleaner/gen/gleanerv1;gleanerv1";
+
+// Gateway 是客户端调服务的入口: 一次 Call 就是转给一台 worker 的一个 HTTP 请求, gateway 从不重发。
+service Gateway {
+  rpc Call(CallRequest) returns (CallResponse);
+  // 放掉一个 affinity 占着的 slot
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+}
+
+message Header {
+  string name = 1;
+  string value = 2;
+}
+
+message CallRequest {
+  // settings 里的 workload 名
+  string workload = 1;
+  string method = 2;
+  // 带 query 的路径, 例如 /session?x=1
+  string path = 3;
+  repeated Header headers = 4;
+  bytes body = 5;
+  // 同一个 affinity 的请求都落到同一台 worker, 第一次用时占一个 slot, 到 Release 或闲置两分钟为止
+  string affinity = 6;
+}
+
+message CallResponse {
+  int32 status = 1;
+  repeated Header headers = 2;
+  bytes body = 3;
+  // 接这个请求的 worker
+  string instance_id = 4;
+}
+
+message ReleaseRequest {
+  string workload = 1;
+  string affinity = 2;
+}
+
+message ReleaseResponse {}

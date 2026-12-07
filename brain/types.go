@@ -3,6 +3,8 @@ package brain
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/wire"
 )
 
 // 这里的类型和 api/openapi.yaml 一一对应, 改一边要同步改另一边
@@ -42,6 +44,10 @@ type Instance struct {
 	TerminationReason string        `json:"termination_reason,omitempty"`
 	ThroughputPerS    *float64      `json:"throughput_per_s"`
 	P95Ms             *float64      `json:"p95_ms"`
+	// gateway 上这台占着的 slot 数
+	InFlight int `json:"in_flight"`
+	// agent 报的整机负载
+	Load *wire.MachineLoad `json:"load,omitempty"`
 }
 
 type Gateway struct {
@@ -56,6 +62,8 @@ type Gateway struct {
 	Capacity        int            `json:"capacity"`
 	InFlight        int            `json:"in_flight"`
 	Workers         GatewayWorkers `json:"workers"`
+	// 客户端入口证书的指纹, SDK 用它固定证书
+	CertSHA256 string `json:"cert_sha256"`
 }
 
 type GatewayWorkers struct {

@@ -397,9 +397,10 @@ paths:
           schema: { type: integer, minimum: 10, default: 60 }
         - name: group_by
           in: query
+          description: "`instance` only applies to `cpu_percent` and `memory_used_gib`."
           schema:
             type: string
-            enum: [region, instance_type, workload, gateway]
+            enum: [region, instance_type, workload, gateway, instance]
         - $ref: "#/components/parameters/Region"
         - $ref: "#/components/parameters/Workload"
       responses:
@@ -940,7 +941,7 @@ components:
 
     Gateway:
       type: object
-      required: [id, driver, region, status, public_addr, private_addr, version, capacity, in_flight, workers]
+      required: [id, driver, region, status, public_addr, private_addr, version, capacity, in_flight, workers, cert_sha256]
       properties:
         id: { type: string }
         driver: { type: string }
@@ -964,6 +965,9 @@ components:
             ready: { type: integer }
             draining: { type: integer }
             registering: { type: integer }
+        cert_sha256:
+          type: string
+          description: SHA-256 of the certificate on the client endpoint at `public_addr`. Clients pin it; empty until the first heartbeat.
 
     InstanceState:
       type: string
@@ -977,7 +981,7 @@ components:
 
     Instance:
       type: object
-      required: [id, driver, region, zone, instance_type, cpu, memory_gib, arch, state, price_per_hour, currency, launched_at]
+      required: [id, driver, region, zone, instance_type, cpu, memory_gib, arch, state, price_per_hour, currency, launched_at, in_flight]
       properties:
         id: { type: string }
         driver: { type: string }
@@ -1015,10 +1019,27 @@ components:
           enum: [reclaimed, scaled_down, rollout, drained, manual, register_timeout, unhealthy, lost, null]
         throughput_per_s:
           type: [number, "null"]
-          description: Completed requests per second over the last 5 minutes.
+          description: Completed requests per second over the last minute.
         p95_ms:
           type: [number, "null"]
-          description: p95 request time over the last 5 minutes.
+          description: p95 request time over the last minute; null when it took no requests.
+        in_flight:
+          type: integer
+          description: Slots in use at its gateway, sticky sessions included.
+        load: { $ref: "#/components/schemas/MachineLoad" }
+
+    MachineLoad:
+      type: object
+      description: Whole-machine load the agent reports every 15 seconds; absent until the second report.
+      required: [cpu_percent, memory_used_gib, memory_total_gib]
+      properties:
+        cpu_percent:
+          type: number
+          description: Average over all vCPUs since the previous report, 0 to 100.
+        memory_used_gib:
+          type: number
+          description: MemTotal minus MemAvailable.
+        memory_total_gib: { type: number }
 
     WorkloadStatus:
       type: object
@@ -1218,15 +1239,18 @@ components:
       type: string
       description: |
         capacity: ready concurrency.
-        in_flight: requests in progress.
+        in_flight: slots in use, sticky sessions included.
         throughput: completed requests per second.
-        p95_ms: p95 request time.
-        error_rate: failed requests / all requests.
+        p95_ms: p95 request time, from a histogram; groups at the same time are averaged.
+        error_rate: requests with no response from the worker, or a 5xx, / all requests.
+        rejected: requests that found no free slot before their deadline, per minute.
+        cpu_percent: machine CPU use per instance, 0 to 100; groups are averaged.
+        memory_used_gib: machine memory in use per instance; groups are averaged.
         instances: instance count, terminated excluded.
         spend_per_hour: current hourly spend.
         reclaims: reclaim notices per bucket.
         recovery_seconds: average recovery time of reclaims in the bucket.
-      enum: [capacity, in_flight, throughput, p95_ms, error_rate, instances, spend_per_hour, reclaims, recovery_seconds]
+      enum: [capacity, in_flight, throughput, p95_ms, error_rate, rejected, cpu_percent, memory_used_gib, instances, spend_per_hour, reclaims, recovery_seconds]
 
     MetricSeries:
       type: object

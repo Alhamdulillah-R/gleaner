@@ -27,7 +27,19 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 	gw.PublicAddr = hb.PublicAddr
 	gw.PrivateAddr = hb.PrivateAddr
 	gw.Version = hb.Version
+	gw.CertSHA256 = hb.CertSHA256
 	gw.lastHeartbeat = now
+
+	for _, wt := range hb.Traffic {
+		k := trafficKey{hb.Region, wt.Workload, hb.ID}
+		win, ok := b.traffic[k]
+		if !ok {
+			win = &trafficWindow{}
+			b.traffic[k] = win
+		}
+		win.traffic.Add(wt.Traffic)
+		win.rejected += wt.Rejected
+	}
 	gw.LastHeartbeatAt = &now
 
 	if gw.Status != "online" {
@@ -64,6 +76,16 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 		t, ok := b.instances[w.InstanceID]
 		if !ok {
 			continue
+		}
+		t.InFlight = w.InFlight
+		t.Load = w.Load
+		if w.Traffic.Requests > 0 {
+			acc, ok := b.instanceTraffic[w.InstanceID]
+			if !ok {
+				acc = &wire.Traffic{}
+				b.instanceTraffic[w.InstanceID] = acc
+			}
+			acc.Add(w.Traffic)
 		}
 		b.applyWorker(gw, t, w, now, &terminates)
 	}

@@ -410,6 +410,28 @@ func (s *store) createToken(ctx context.Context, t Token, secretHash string) err
 	return nil
 }
 
+/**
+ * tokenHashes 返回没吊销的客户端 token 的 SHA-256, 下发给 gateway。
+ */
+func (s *store) tokenHashes(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT secret_hash FROM tokens WHERE revoked_at IS NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list token hashes: %w", err)
+	}
+	defer closeRows(rows)
+
+	hashes := []string{}
+	for rows.Next() {
+		var h string
+		err = rows.Scan(&h)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan token hash: %w", err)
+		}
+		hashes = append(hashes, h)
+	}
+	return hashes, rows.Err()
+}
+
 func (s *store) listTokens(ctx context.Context) ([]Token, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name, prefix, created_at, last_used_at FROM tokens WHERE revoked_at IS NULL ORDER BY created_at`)
 	if err != nil {
@@ -600,9 +622,14 @@ func (s *store) insertSamples(ctx context.Context, at time.Time, samples []sampl
 }
 
 /**
- * series 按桶取指标: 同一时刻先按 groupBy 求和, 再在桶里取平均。
+ * series 按桶取指标: 同一时刻先按 groupBy 求和 (average 时求平均), 再在桶里取平均。
  */
-func (s *store) series(ctx context.Context, name string, from, to time.Time, step int, groupBy string, filter map[string]string) (map[string][][2]any, error) {
+func (s *store) series(ctx context.Context, name string, from, to time.Time, step int, groupBy string, filter map[string]string, average bool) (map[string][][2]any, error) {
+	combine := "SUM(value)"
+	if average {
+		combine = "AVG(value)"
+	}
+
 	var args []any
 	grp := "''"
 	if groupBy != "" {
@@ -622,7 +649,7 @@ SELECT bucket, grp, AVG(total) FROM (
 	SELECT (at / 1000 / ` + strconv.Itoa(step) + `) * ` + strconv.Itoa(step) + ` AS bucket,
 	       at,
 	       ` + grp + ` AS grp,
-	       SUM(value) AS total
+	       ` + combine + ` AS total
 	FROM samples
 	WHERE ` + strings.Join(where, " AND ") + `
 	GROUP BY at, grp

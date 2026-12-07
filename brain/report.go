@@ -11,6 +11,7 @@ import (
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/optimizer"
+	"github.com/Alhamdulillah-R/gleaner/wire"
 )
 
 /**
@@ -615,6 +616,9 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 		"throughput":       "req/s",
 		"p95_ms":           "ms",
 		"error_rate":       "ratio",
+		"rejected":         "requests",
+		"cpu_percent":      "%",
+		"memory_used_gib":  "GiB",
 		"instances":        "count",
 		"spend_per_hour":   currency + "/h",
 		"reclaims":         "count",
@@ -635,7 +639,7 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 	var groups map[string][][2]any
 	var err error
 	switch name {
-	case "capacity", "in_flight", "instances", "spend_per_hour":
+	case "capacity", "in_flight", "instances", "spend_per_hour", "throughput", "rejected", "p95_ms", "error_rate", "cpu_percent", "memory_used_gib":
 		filter := map[string]string{}
 		if region != "" {
 			filter["region"] = region
@@ -643,7 +647,9 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 		if workloadName != "" {
 			filter["workload"] = workloadName
 		}
-		groups, err = b.store.series(ctx, name, from, to, step, groupBy, filter)
+		// 比例和耗时不能相加, 同一时刻的几组取平均
+		average := slices.Contains([]string{"p95_ms", "error_rate", "cpu_percent", "memory_used_gib"}, name)
+		groups, err = b.store.series(ctx, name, from, to, step, groupBy, filter, average)
 
 	case "reclaims", "recovery_seconds":
 		groups, err = b.eventSeries(ctx, name, from, to, step, groupBy, region, workloadName)
@@ -754,11 +760,52 @@ func (b *Brain) eventSeries(ctx context.Context, name string, from, to time.Time
 }
 
 /**
- * sample 每分钟记一次容量、实例数和花费速率。
+ * sample 每分钟记一次容量、实例数、花费速率、数据面统计和整机负载。
  */
 func (b *Brain) sample(ctx context.Context) {
 	b.mu.Lock()
 	var samples []sample
+
+	now := time.Now()
+	seconds := now.Sub(b.lastSampleAt).Seconds()
+	b.lastSampleAt = now
+
+	for k, win := range b.traffic {
+		labels := map[string]string{"region": k.region, "workload": k.workload, "gateway": k.gateway}
+		samples = append(samples, sample{Name: "throughput", Labels: labels, Value: float64(win.traffic.Requests) / seconds})
+		samples = append(samples, sample{Name: "rejected", Labels: labels, Value: float64(win.rejected)})
+		if win.traffic.Requests > 0 {
+			p95, _ := win.traffic.Quantile(0.95)
+			samples = append(samples, sample{Name: "p95_ms", Labels: labels, Value: p95})
+			samples = append(samples, sample{Name: "error_rate", Labels: labels, Value: float64(win.traffic.Failures) / float64(win.traffic.Requests)})
+		}
+	}
+	b.traffic = map[trafficKey]*trafficWindow{}
+
+	for _, t := range b.instances {
+		if t.State != StateReady && t.State != StateDraining {
+			continue
+		}
+
+		throughput := 0.0
+		t.P95Ms = nil
+		acc, ok := b.instanceTraffic[t.ID]
+		if ok {
+			throughput = float64(acc.Requests) / seconds
+			p95, found := acc.Quantile(0.95)
+			if found {
+				t.P95Ms = &p95
+			}
+		}
+		t.ThroughputPerS = &throughput
+
+		if t.Load != nil {
+			labels := map[string]string{"region": t.Region, "workload": t.Workload, "instance_type": t.InstanceType, "instance": t.ID}
+			samples = append(samples, sample{Name: "cpu_percent", Labels: labels, Value: t.Load.CPUPercent})
+			samples = append(samples, sample{Name: "memory_used_gib", Labels: labels, Value: t.Load.MemoryUsedGiB})
+		}
+	}
+	b.instanceTraffic = map[string]*wire.Traffic{}
 
 	type gwKey struct{ region, workload, gateway string }
 	capacity := map[gwKey]float64{}

@@ -28,3 +28,5 @@ go.work.sum
 .vscode/
 *.swp
 .DS_Store
+sdk/python/.venv/
+__pycache__/
