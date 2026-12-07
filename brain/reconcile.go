@@ -277,18 +277,27 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		})
 	}
 
+	planned := map[groupKey]bool{}
+	for _, item := range plan.Items {
+		planned[groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}] = true
+	}
+
 	perHour := 0.0
 	regionCount := map[string]int{}
 	active := map[groupKey][]*tracked{}
 	for _, t := range b.instances {
 		perHour += t.PricePerHour
-		regionCount[optimizer.RegionKey(t.Driver, t.Region)]++
 
 		if t.terminating || t.drainRequested || t.State == StateDraining {
 			continue
 		}
 		k := groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}
 		active[k] = append(active[k], t)
+
+		// 等着被换掉的不占地域名额, 不然换机型或换版本时新机器开不出来, 旧机器又要等新机器 ready 才撤
+		if planned[k] && b.upToDate(s, t) {
+			regionCount[optimizer.RegionKey(t.Driver, t.Region)]++
+		}
 	}
 
 	tryLaunch := func(item optimizer.Item) {
