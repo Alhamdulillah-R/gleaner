@@ -1,8 +1,16 @@
 {
   "name": "gleaner",
-  "listen": "10.10.1.248:17600",
+  "listen": "0.0.0.0:17600",
+  "tls": {
+    "cert_file": "/etc/gleaner/brain.crt",
+    "key_file": "/etc/gleaner/brain.key"
+  },
+  "public_url": "https://203.0.113.10:17600",
+  "binaries": {
+    "linux/amd64": "/opt/gleaner/bin/gleaner"
+  },
   "admin_token": "<at least 16 random characters>",
-  "gateway_secret": "<at least 16 random characters, same as the gateway>",
+  "gateway_secret": "<at least 16 random characters, same as external gateways>",
   "cors_origins": [],
   "database": "/var/lib/gleaner/brain.db",
   "drivers": {
@@ -11,23 +19,24 @@
       "access_key_secret": "<RAM user AccessKey secret>",
       "spot_duration_hours": 0,
       "system_disk": {
-        "category": "cloud_essd_entry",
+        "categories": ["cloud_essd_entry", "cloud_auto", "cloud_essd"],
         "size_gib": 20
       },
+      "instance_types": [
+        "ecs.e-c1m1.large",
+        "ecs.u1-c1m1.2xlarge",
+        "ecs.u1-c1m2.2xlarge",
+        "ecs.c7.2xlarge"
+      ],
+      "base_image_family": "acs:ubuntu_24_04_x64",
+      "builder_instance_type": "ecs.c7.2xlarge",
       "regions": {
         "cn-hangzhou": {
           "security_group_id": "sg-xxxxxxxxxxxxxxxxxxxx",
           "vswitches": {
             "cn-hangzhou-j": "vsw-xxxxxxxxxxxxxxxxxxxxx",
             "cn-hangzhou-k": "vsw-xxxxxxxxxxxxxxxxxxxxx"
-          },
-          "instance_types": [
-            "ecs.e-c1m1.large",
-            "ecs.u1-c1m1.2xlarge",
-            "ecs.u1-c1m2.2xlarge",
-            "ecs.c7.2xlarge"
-          ],
-          "internet_max_bandwidth_out": 0
+          }
         }
       }
     }
@@ -41,7 +50,24 @@
         "preference_weight": 1,
         "max_instances": 2,
         "instance_types": [],
-        "max_spot_price": null
+        "max_spot_price": null,
+        "gateway": {
+          "mode": "external"
+        }
+      },
+      {
+        "driver": "alicloud",
+        "region": "ap-northeast-1",
+        "enabled": true,
+        "preference_weight": 0.5,
+        "max_instances": 2,
+        "instance_types": [],
+        "max_spot_price": null,
+        "gateway": {
+          "mode": "managed",
+          "instance_type": "ecs.e-c1m1.large",
+          "public_bandwidth_mbps": 20
+        }
       }
     ],
     "budget": {
@@ -69,7 +95,8 @@
         "concurrency_per_core": 1,
         "target_concurrency": 2,
         "sla_p95_ms": 2000,
-        "replica_b_peak_share": 0
+        "replica_b_peak_share": 0.5,
+        "setup": "curl -fsS -o /usr/local/bin/cpuhash 'https://example.com/cpuhash' && chmod 755 /usr/local/bin/cpuhash"
       }
     ],
     "images": [

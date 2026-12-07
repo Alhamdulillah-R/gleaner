@@ -55,6 +55,8 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("POST /control/terminate-all", b.handleTerminateAll)
 	api.HandleFunc("GET /drivers", b.handleListDrivers)
 	api.HandleFunc("GET /drivers/{driver}/regions/{region}/offerings", b.handleListOfferings)
+	api.HandleFunc("GET /regions", b.handleListRegions)
+	api.HandleFunc("POST /drivers/{driver}/regions/{region}/rebuild-image", b.handleRebuildImage)
 	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
 	})
@@ -62,6 +64,8 @@ func (b *Brain) routes() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/v1/", b.withCORS(b.requireAdmin(http.StripPrefix("/api/v1", api))))
 	root.HandleFunc("POST /internal/v1/heartbeat", b.handleHeartbeat)
+	root.HandleFunc("POST /internal/v1/gateways/enroll", b.handleEnroll)
+	root.HandleFunc("GET /internal/v1/binaries/{os}/{arch}", b.handleBinary)
 	return root
 }
 
@@ -100,18 +104,22 @@ func (b *Brain) requireAdmin(next http.Handler) http.Handler {
 }
 
 func (b *Brain) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if subtle.ConstantTimeCompare([]byte(token), []byte(b.cfg.GatewaySecret)) != 1 {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or wrong gateway secret")
-		return
-	}
-
 	var hb wire.GatewayHeartbeat
 	if !decodeJSON(w, r, &hb, false) {
 		return
 	}
 	if hb.ID == "" || hb.Driver == "" || hb.Region == "" {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "id, driver and region are required")
+		return
+	}
+
+	// brain 开的 gateway 用自己的密钥, 自己部署的 gateway 用共享密钥
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	b.mu.Lock()
+	secret := b.gatewaySecret(hb.ID)
+	b.mu.Unlock()
+	if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) != 1 {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or wrong gateway secret")
 		return
 	}
 
@@ -124,6 +132,70 @@ func (b *Brain) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (b *Brain) handleEnroll(w http.ResponseWriter, r *http.Request) {
+	var req wire.EnrollRequest
+	if !decodeJSON(w, r, &req, false) {
+		return
+	}
+
+	resp, status, err := b.enrollGateway(r.Context(), req)
+	switch status {
+	case http.StatusOK:
+		writeJSON(w, http.StatusOK, resp)
+	case http.StatusUnauthorized:
+		writeError(w, status, "unauthorized", err.Error())
+	case http.StatusForbidden:
+		writeError(w, status, "forbidden", err.Error())
+	case http.StatusServiceUnavailable:
+		writeError(w, status, "unavailable", err.Error())
+	default:
+		writeInternal(w, err)
+	}
+}
+
+/**
+ * handleBinary 把 gleaner 发给做镜像的临时机, 它按脚本里的 sha256 校验。
+ */
+func (b *Brain) handleBinary(w http.ResponseWriter, r *http.Request) {
+	platform := r.PathValue("os") + "/" + r.PathValue("arch")
+	bin, ok := b.binaries[platform]
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("no binary for %s", platform))
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeFile(w, r, bin.path)
+}
+
+func (b *Brain) handleListRegions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": b.regionViews()})
+}
+
+func (b *Brain) handleRebuildImage(w http.ResponseWriter, r *http.Request) {
+	driver := r.PathValue("driver")
+	region := r.PathValue("region")
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	found := false
+	for _, rs := range b.settings.Regions {
+		if rs.Driver == driver && rs.Region == region && rs.Gateway.Mode == "managed" {
+			found = true
+		}
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("%s/%s is not a managed region", driver, region))
+		return
+	}
+
+	j := b.job(optimizer.RegionKey(driver, region))
+	j.forceImage = true
+	j.failedRecipe = ""
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 
 func (b *Brain) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +373,7 @@ func (b *Brain) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := validateSettings(body, b.driverNames())
+	err := validateSettings(body, b.driverNames(), b.managedDrivers())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
@@ -536,7 +608,7 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := validateSettings(next.SettingsBody, b.driverNames())
+	err := validateSettings(next.SettingsBody, b.driverNames(), b.managedDrivers())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
@@ -545,33 +617,43 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	prev := b.settings
-	if next.Version != prev.Version {
-		writeError(w, http.StatusConflict, "version_conflict", fmt.Sprintf("settings are at version %d, not %d", prev.Version, next.Version))
+	if next.Version != b.settings.Version {
+		writeError(w, http.StatusConflict, "version_conflict", fmt.Sprintf("settings are at version %d, not %d", b.settings.Version, next.Version))
 		return
 	}
 
-	changes, err := diffSettings(prev.SettingsBody, next.SettingsBody)
+	saved, err := b.commitSettings(r.Context(), next.SettingsBody, "admin")
 	if err != nil {
 		writeInternal(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+/**
+ * commitSettings 保存新一版设置并发事件, 服务或镜像版本变了就开始换代, 调用方要持有 mu。
+ */
+func (b *Brain) commitSettings(ctx context.Context, body SettingsBody, changedBy string) (Settings, error) {
+	prev := b.settings
+
+	changes, err := diffSettings(prev.SettingsBody, body)
+	if err != nil {
+		return prev, err
 	}
 	if len(changes) == 0 {
-		writeJSON(w, http.StatusOK, prev)
-		return
+		return prev, nil
 	}
 
-	next.Version = prev.Version + 1
-	err = b.store.saveSettings(r.Context(), next, "admin", changes)
+	next := Settings{SettingsBody: body, Version: prev.Version + 1}
+	err = b.store.saveSettings(ctx, next, changedBy, changes)
 	if err != nil {
-		writeInternal(w, err)
-		return
+		return prev, err
 	}
 	b.settings = next
 
 	b.emit(Event{
 		Type:    "settings.changed",
-		Message: fmt.Sprintf("Settings changed to version %d (%d changes).", next.Version, len(changes)),
+		Message: fmt.Sprintf("Settings changed to version %d by %s (%d changes).", next.Version, changedBy, len(changes)),
 		Data:    mustJSON(map[string]any{"version": next.Version, "changes": changes}),
 	})
 
@@ -582,8 +664,7 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			Message: fmt.Sprintf("Settings version %d changes a workload or image version, replacing outdated instances.", next.Version),
 		})
 	}
-
-	writeJSON(w, http.StatusOK, next)
+	return next, nil
 }
 
 /**
@@ -816,7 +897,11 @@ func (b *Brain) handleListDrivers(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "driver_error", fmt.Sprintf("%s: %v", name, err))
 			return
 		}
-		items = append(items, Driver{Name: name, Regions: regions})
+		items = append(items, Driver{
+			Name:           name,
+			Regions:        regions,
+			ManagedRegions: slices.Contains(b.managedDrivers(), name),
+		})
 	}
 	slices.SortFunc(items, func(x, y Driver) int {
 		return cmp.Compare(x.Name, y.Name)

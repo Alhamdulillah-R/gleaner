@@ -16,7 +16,9 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/agent"
 	"github.com/Alhamdulillah-R/gleaner/brain"
 	"github.com/Alhamdulillah-R/gleaner/certs"
+	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/gateway"
+	"github.com/Alhamdulillah-R/gleaner/wire"
 
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/local"
@@ -42,6 +44,8 @@ func main() {
 		err = runGateway(ctx, os.Args[2:])
 	case "agent":
 		err = runAgent(ctx, os.Args[2:])
+	case "node":
+		err = runNode(ctx, os.Args[2:])
 	case "standalone":
 		err = runStandalone(ctx, os.Args[2:])
 	case "cert":
@@ -63,7 +67,47 @@ func usage() {
   gleaner gateway -config gateway.json
   gleaner standalone -config standalone.json   (brain and gateway in one process)
   gleaner agent   -driver <cloud driver>
+  gleaner node    -driver <cloud driver>   (runs as agent or gateway, as the user data says)
   gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key`)
+}
+
+/**
+ * runNode 是 brain 做的镜像里的开机入口, 按 UserData 里的角色当 agent 或 gateway。
+ */
+func runNode(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("node", flag.ExitOnError)
+	driver := fs.String("driver", "", "cloud driver this instance runs on")
+	stateDir := fs.String("state-dir", "/var/lib/gleaner", "where a gateway keeps its identity")
+	err := fs.Parse(args)
+	if err != nil {
+		return err
+	}
+	if *driver == "" {
+		return errors.New("node: -driver is required")
+	}
+
+	md, err := cloud.OpenMetadata(*driver)
+	if err != nil {
+		return err
+	}
+	raw, err := md.UserData(ctx)
+	if err != nil {
+		return err
+	}
+
+	var role wire.NodeRole
+	err = json.Unmarshal([]byte(raw), &role)
+	if err != nil {
+		return fmt.Errorf("node: decode user data: %w", err)
+	}
+
+	switch role.Role {
+	case wire.RoleAgent:
+		return agent.Run(ctx, *driver)
+	case wire.RoleGateway:
+		return gateway.RunManaged(ctx, *driver, *stateDir)
+	}
+	return fmt.Errorf("node: user data has unknown role %q", role.Role)
 }
 
 /**

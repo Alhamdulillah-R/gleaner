@@ -228,13 +228,21 @@ type SettingsBody struct {
 }
 
 type RegionSettings struct {
-	Driver           string   `json:"driver"`
-	Region           string   `json:"region"`
-	Enabled          bool     `json:"enabled"`
-	PreferenceWeight float64  `json:"preference_weight"`
-	MaxInstances     int      `json:"max_instances"`
-	InstanceTypes    []string `json:"instance_types"`
-	MaxSpotPrice     *float64 `json:"max_spot_price"`
+	Driver           string        `json:"driver"`
+	Region           string        `json:"region"`
+	Enabled          bool          `json:"enabled"`
+	PreferenceWeight float64       `json:"preference_weight"`
+	MaxInstances     int           `json:"max_instances"`
+	InstanceTypes    []string      `json:"instance_types"`
+	MaxSpotPrice     *float64      `json:"max_spot_price"`
+	Gateway          RegionGateway `json:"gateway"`
+}
+
+type RegionGateway struct {
+	// managed: brain 建网络、做镜像、开按量实例当 gateway; external: 自己部署的 gateway
+	Mode                string `json:"mode"`
+	InstanceType        string `json:"instance_type,omitempty"`
+	PublicBandwidthMbps int    `json:"public_bandwidth_mbps,omitempty"`
 }
 
 type BudgetSettings struct {
@@ -262,11 +270,46 @@ type WorkloadSettings struct {
 	TargetConcurrency  int         `json:"target_concurrency"`
 	SLAP95Ms           int         `json:"sla_p95_ms"`
 	ReplicaBPeakShare  float64     `json:"replica_b_peak_share"`
+	// 做镜像时以 root 跑的 shell, 装这个服务要的东西
+	Setup string `json:"setup,omitempty"`
 }
 
 type HealthCheck struct {
 	Path            string `json:"path"`
 	IntervalSeconds int    `json:"interval_seconds"`
+}
+
+/**
+ * RegionStatus 是一个地域准备到哪一步了。
+ */
+type RegionStatus struct {
+	Driver      string `json:"driver"`
+	Region      string `json:"region"`
+	Enabled     bool   `json:"enabled"`
+	GatewayMode string `json:"gateway_mode"`
+	// 后台任务正在跑
+	Provisioning   bool                   `json:"provisioning"`
+	Stage          string                 `json:"stage"`
+	LastError      string                 `json:"last_error"`
+	NetworkReady   bool                   `json:"network_ready"`
+	Image          *RegionImage           `json:"image"`
+	ManagedGateway *RegionGatewayInstance `json:"managed_gateway"`
+}
+
+type RegionImage struct {
+	ImageID string `json:"image_id"`
+	Version string `json:"version"`
+	// 和当前的服务 setup、gleaner 版本一致
+	Current bool `json:"current"`
+}
+
+type RegionGatewayInstance struct {
+	ID         string     `json:"id"`
+	InstanceID string     `json:"instance_id"`
+	PublicIP   string     `json:"public_ip"`
+	PrivateIP  string     `json:"private_ip"`
+	LaunchedAt time.Time  `json:"launched_at"`
+	EnrolledAt *time.Time `json:"enrolled_at"`
 }
 
 type ImageSettings struct {
@@ -315,6 +358,8 @@ type ControlState struct {
 type Driver struct {
 	Name    string   `json:"name"`
 	Regions []string `json:"regions"`
+	// 能建网络、做镜像, 地域可以用 managed gateway
+	ManagedRegions bool `json:"managed_regions"`
 }
 
 type Offering struct {

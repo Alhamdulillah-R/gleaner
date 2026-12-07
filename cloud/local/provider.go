@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -228,7 +229,11 @@ func (p *Provider) Terminate(ctx context.Context, ids []string) error {
 /**
  * List 返回还活着、且所有 tag 都匹配的实例。
  */
-func (p *Provider) List(ctx context.Context, tags map[string]string) ([]cloud.Instance, error) {
+func (p *Provider) List(ctx context.Context, regions []string, tags map[string]string) ([]cloud.Instance, error) {
+	if !slices.Contains(regions, "local") {
+		return nil, nil
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

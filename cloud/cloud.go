@@ -38,6 +38,10 @@ type LaunchSpec struct {
 	// 出价上限, 0 表示跟随市场价
 	MaxPricePerHour float64
 	Tags            map[string]string
+	// 按量付费的普通实例, gateway 和做镜像的临时机用
+	OnDemand bool
+	// 公网出带宽 Mbps, 0 表示不分配公网 IP
+	PublicBandwidthMbps int
 }
 
 type InstanceState string
@@ -58,6 +62,7 @@ type Instance struct {
 	InstanceType string
 	State        InstanceState
 	PrivateIP    string
+	PublicIP     string
 	LaunchedAt   time.Time
 	Tags         map[string]string
 }
@@ -78,8 +83,8 @@ type Provider interface {
 	Offerings(ctx context.Context, region string) ([]Offering, error)
 	Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
 	Terminate(ctx context.Context, ids []string) error
-	// 只返回还活着的实例, 每个 tag 都要匹配
-	List(ctx context.Context, tags map[string]string) ([]Instance, error)
+	// 只返回这些地域里还活着的实例, 每个 tag 都要匹配
+	List(ctx context.Context, regions []string, tags map[string]string) ([]Instance, error)
 	Close() error
 }
 
@@ -92,6 +97,34 @@ type Metadata interface {
 	UserData(ctx context.Context) (string, error)
 	// 收到回收通知时送出一次, 之后或 ctx 结束时关闭 channel
 	WatchReclaim(ctx context.Context) (<-chan ReclaimNotice, error)
+}
+
+/**
+ * NetworkProvisioner 是可选能力: 在一个地域里建好开机需要的网络, 已经有的直接复用。
+ */
+type NetworkProvisioner interface {
+	// publicPorts 是要对公网开放的 TCP 端口, 返回能开机的可用区
+	EnsureNetwork(ctx context.Context, region string, publicPorts []int) ([]string, error)
+}
+
+/**
+ * ImageBuildSpec 描述要做的一个自定义镜像。
+ */
+type ImageBuildSpec struct {
+	Region string
+	Name   string
+	// 以 root 跑在临时机上的 shell 脚本, 退出码非 0 算失败
+	Setup string
+	Tags  map[string]string
+}
+
+/**
+ * ImageBuilder 是可选能力: 开临时机跑 setup 脚本, 打成自定义镜像, 再释放临时机。
+ */
+type ImageBuilder interface {
+	// progress 收到每个阶段的说明, 失败时 error 里带上脚本输出
+	BuildImage(ctx context.Context, spec ImageBuildSpec, progress func(stage string)) (string, error)
+	DeleteImage(ctx context.Context, region, imageID string) error
 }
 
 /**

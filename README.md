@@ -132,6 +132,44 @@ gleaner cert -hosts 203.0.113.10 -cert brain.crt -key brain.key
 Browsers do not trust a self-signed certificate; open the brain URL once and accept it
 before pointing the console at it.
 
+**Managed regions.** With a driver that can create networks and images (`alicloud` can),
+the brain sets a region up itself. Give the brain its public address and the gleaner
+binary it hands to new instances:
+
+```jsonc
+// brain.json
+"public_url": "https://203.0.113.10:17600",
+"binaries": { "linux/amd64": "/opt/gleaner/bin/gleaner" }
+```
+
+Then enable a region with a managed gateway in the settings:
+
+```json
+{
+  "driver": "alicloud",
+  "region": "ap-northeast-1",
+  "enabled": true,
+  "gateway": { "mode": "managed", "instance_type": "ecs.e-c1m1.large", "public_bandwidth_mbps": 20 }
+}
+```
+
+The brain then, in the background:
+
+1. creates a VPC, a vswitch in every zone and a security group, all tagged `gleaner-network`;
+2. builds an image on a temporary spot instance: it installs gleaner as the `gleaner-node`
+   service and runs every workload's `setup` script;
+3. launches an on-demand gateway from that image. The gateway exchanges a one-time token
+   for its own secret and starts heartbeating;
+4. launches spot workers as usual.
+
+`GET /api/v1/regions` and the `region.*`, `image.*` and `gateway.*` events show progress.
+Changing a workload's `setup` or the brain's binary builds new images and rolls the
+workers over. Images the brain built are deleted once nothing runs on them. Disabling the
+region releases its gateway after the last worker is gone.
+
+Regions with `"mode": "external"` work as before: you provide the network, the image and
+the gateway.
+
 ### Design rules
 
 1. **The control plane is not on the data path.** Requests go client → gateway → worker.

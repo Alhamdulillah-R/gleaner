@@ -11,10 +11,24 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
+// 实例的角色, 写在 UserData 的 role 里, gleaner node 按它决定跑什么
+const (
+	RoleAgent   = "agent"
+	RoleGateway = "gateway"
+)
+
 /**
- * UserData 是 brain 开机时交给实例的启动数据, agent 从 metadata 里读回。
+ * NodeRole 只读 UserData 里的角色。
+ */
+type NodeRole struct {
+	Role string `json:"role"`
+}
+
+/**
+ * UserData 是 brain 开机时交给 spot worker 的启动数据, agent 从 metadata 里读回。
  */
 type UserData struct {
+	Role string `json:"role"`
 	// gateway 给 agent 注册用的内网地址 host:port
 	Gateway string `json:"gateway"`
 	// 一次性注册 token
@@ -93,6 +107,39 @@ type GatewayHeartbeat struct {
 	PrivateAddr string         `json:"private_addr"`
 	Version     string         `json:"version"`
 	Workers     []WorkerReport `json:"workers"`
+}
+
+/**
+ * GatewayUserData 是 brain 开 gateway 时交给它的启动数据。
+ */
+type GatewayUserData struct {
+	Role  string `json:"role"`
+	Brain string `json:"brain"`
+	// brain 用自签证书时的指纹
+	BrainCertSHA256 string `json:"brain_cert_sha256"`
+	// 一次性注册 token, 换这台 gateway 自己的密钥
+	EnrollToken string `json:"enroll_token"`
+}
+
+/**
+ * EnrollRequest 是 brain 开出来的 gateway 第一次启动时向 brain 报到。
+ */
+type EnrollRequest struct {
+	InstanceID  string `json:"instance_id"`
+	EnrollToken string `json:"enroll_token"`
+}
+
+/**
+ * EnrollResponse 是 brain 发给 gateway 的身份和密钥。
+ */
+type EnrollResponse struct {
+	ID     string `json:"id"`
+	Driver string `json:"driver"`
+	Region string `json:"region"`
+	// 心跳认证和校验 worker 注册 token 都用它
+	Secret      string `json:"secret"`
+	PrivateAddr string `json:"private_addr"`
+	PublicAddr  string `json:"public_addr"`
 }
 
 /**

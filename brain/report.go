@@ -383,6 +383,21 @@ func (b *Brain) gatewayViews(region string) []Gateway {
 			views = append(views, gw.Gateway)
 		}
 	}
+
+	// brain 开了但还没发过心跳的 gateway
+	for _, g := range b.managed {
+		_, reporting := b.gateways[g.ID]
+		if reporting || (region != "" && g.Region != region) {
+			continue
+		}
+		views = append(views, Gateway{
+			ID:      g.ID,
+			Driver:  g.Driver,
+			Region:  g.Region,
+			Status:  "provisioning",
+			Workers: GatewayWorkers{},
+		})
+	}
 	slices.SortFunc(views, func(x, y Gateway) int {
 		return cmp.Compare(x.ID, y.ID)
 	})

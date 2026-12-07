@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type launchAction struct {
 	item         optimizer.Item
 	offering     cloud.Offering
 	gateway      string
+	gatewayID    string
 	spec         workload.Spec
 	imageID      string
 	imageVersion string
@@ -46,6 +48,9 @@ type groupKey struct {
 func (b *Brain) reconcile(ctx context.Context) {
 	b.refreshOfferings(ctx)
 	b.syncProviders(ctx)
+	b.syncManagedGateways(ctx)
+	b.provisionRegions(ctx)
+	b.pruneImages(ctx)
 
 	now := time.Now().UTC()
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -63,6 +68,10 @@ func (b *Brain) refreshOfferings(ctx context.Context) {
 	var due []RegionSettings
 	for _, r := range b.settings.Regions {
 		key := optimizer.RegionKey(r.Driver, r.Region)
+		// managed 地域的网络建好之前没有报价可查
+		if r.Gateway.Mode == "managed" && !b.job(key).networkReady {
+			continue
+		}
 		if r.Enabled && time.Since(b.offeringsAt[key]) >= 10*time.Minute {
 			due = append(due, r)
 		}
@@ -103,7 +112,23 @@ func (b *Brain) syncProviders(ctx context.Context) {
 	tags := map[string]string{"gleaner": b.cfg.Name}
 
 	for name, p := range b.providers {
-		live, err := p.List(ctx, tags)
+		// 设置里的地域加上还有实例的地域, 停用的地域里的实例也要继续跟踪
+		b.mu.Lock()
+		regionSet := map[string]bool{}
+		for _, r := range b.settings.Regions {
+			if r.Driver == name {
+				regionSet[r.Region] = true
+			}
+		}
+		for _, t := range b.instances {
+			if t.Driver == name {
+				regionSet[t.Region] = true
+			}
+		}
+		b.mu.Unlock()
+
+		regions := slices.Sorted(maps.Keys(regionSet))
+		live, err := p.List(ctx, regions, tags)
 
 		b.mu.Lock()
 		if err != nil {
@@ -367,6 +392,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			item:         item,
 			offering:     off,
 			gateway:      gw.PrivateAddr,
+			gatewayID:    gw.ID,
 			spec:         workloadSpec(w),
 			imageID:      img.ImageID,
 			imageVersion: img.Version,
@@ -517,9 +543,14 @@ func (b *Brain) terminate(ctx context.Context, a terminateAction) {
 }
 
 func (b *Brain) launch(ctx context.Context, a launchAction) {
+	b.mu.Lock()
+	secret := b.gatewaySecret(a.gatewayID)
+	b.mu.Unlock()
+
 	userData, err := json.Marshal(wire.UserData{
+		Role:     wire.RoleAgent,
 		Gateway:  a.gateway,
-		Token:    wire.NewToken(b.cfg.GatewaySecret),
+		Token:    wire.NewToken(secret),
 		Workload: a.spec,
 		Replica:  a.item.Replica,
 	})

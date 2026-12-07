@@ -16,6 +16,10 @@ type Config struct {
 	Listen string `json:"listen"`
 	// 设置后 API 走 HTTPS
 	TLS *TLSConfig `json:"tls"`
+	// gateway 和做镜像的临时机从公网连 brain 的地址, 例如 https://203.0.113.10:17600
+	PublicURL string `json:"public_url"`
+	// 做镜像时装进去的 gleaner, "linux/amd64" -> 本机文件路径
+	Binaries map[string]string `json:"binaries"`
 	// 控制台和 CLI 用的管理员 token
 	AdminToken string `json:"admin_token"`
 	// brain 和 gateway 共用的密钥, 也用来签实例注册 token

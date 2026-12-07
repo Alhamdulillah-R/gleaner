@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,6 +40,11 @@ type Brain struct {
 	recoveries  []*pendingRecovery
 	rollout     bool
 	alerts      map[string]Alert
+	// brain 开出来的 gateway, 按 gateway ID
+	managed    map[string]*managedGateway
+	regionJobs map[string]*regionJob
+	// 做镜像时发给临时机的 gleaner, 按平台
+	binaries map[string]binaryFile
 }
 
 /**
@@ -88,6 +94,21 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		offerings:   map[string][]cloud.Offering{},
 		offeringsAt: map[string]time.Time{},
 		alerts:      map[string]Alert{},
+		managed:     map[string]*managedGateway{},
+		regionJobs:  map[string]*regionJob{},
+	}
+
+	b.binaries, err = loadBinaries(cfg.Binaries)
+	if err != nil {
+		return nil, errors.Join(err, st.close())
+	}
+
+	gws, err := st.managedGateways(ctx)
+	if err != nil {
+		return nil, errors.Join(err, st.close())
+	}
+	for _, g := range gws {
+		b.managed[g.ID] = &g
 	}
 
 	for name, raw := range cfg.Drivers {
@@ -103,7 +124,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		return nil, errors.Join(err, b.closeProviders(), st.close())
 	}
 	if !found {
-		err = validateSettings(cfg.Settings, b.driverNames())
+		err = validateSettings(cfg.Settings, b.driverNames(), b.managedDrivers())
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("brain: settings in config: %w", err), b.closeProviders(), st.close())
 		}
@@ -135,7 +156,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		b.instances[inst.ID] = &tracked{Instance: inst}
 	}
 
-	log.Printf("[Info] brain: settings v%d, %d live instances, drivers %v", settings.Version, len(alive), b.driverNames())
+	log.Printf("[Info] brain: settings v%d, %d live instances, %d managed gateways, drivers %v (managed regions: %v)", settings.Version, len(alive), len(b.managed), b.driverNames(), b.managedDrivers())
 	return b, nil
 }
 
@@ -216,6 +237,22 @@ func (b *Brain) driverNames() []string {
 	for name := range b.cfg.Drivers {
 		names = append(names, name)
 	}
+	return names
+}
+
+/**
+ * managedDrivers 是能自己建网络、做镜像的 driver, 只有它们的地域能用 managed gateway。
+ */
+func (b *Brain) managedDrivers() []string {
+	var names []string
+	for name, p := range b.providers {
+		_, network := p.(cloud.NetworkProvisioner)
+		_, images := p.(cloud.ImageBuilder)
+		if network && images {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
 	return names
 }
 

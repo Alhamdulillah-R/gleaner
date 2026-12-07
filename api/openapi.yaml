@@ -638,6 +638,61 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /regions:
+    get:
+      tags: [drivers]
+      summary: Setup progress of every region in the settings
+      description: |
+        For a region with a managed gateway the brain creates the network, builds the
+        image and launches the gateway in the background. Poll this, or follow the
+        `region.*`, `image.*` and `gateway.*` events, to show progress.
+      operationId: listRegions
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/RegionStatus" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /drivers/{driver}/regions/{region}/rebuild-image:
+    post:
+      tags: [drivers]
+      summary: Build a fresh image for a managed region
+      description: |
+        Images are rebuilt automatically when a workload's `setup` or the brain's gleaner
+        binary changes. Use this to pick up a newer base image. The new image replaces
+        running instances through a rollout.
+      operationId: rebuildImage
+      parameters:
+        - name: driver
+          in: path
+          required: true
+          schema: { type: string }
+        - name: region
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Accepted, the build starts on the next reconcile pass
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: { type: boolean }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
 components:
   securitySchemes:
     adminToken:
@@ -739,7 +794,7 @@ components:
         severity: { type: string, enum: [warning, critical] }
         kind:
           type: string
-          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error]
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup]
         message: { type: string }
         since: { type: string, format: date-time }
         gateway_id: { type: [string, "null"] }
@@ -752,7 +807,10 @@ components:
         id: { type: string }
         driver: { type: string }
         region: { type: string }
-        status: { type: string, enum: [online, lost] }
+        status:
+          type: string
+          enum: [online, lost, provisioning]
+          description: "`provisioning`: the brain launched this gateway and is waiting for its first heartbeat; the address fields are empty."
         public_addr: { type: string, examples: ["116.62.213.60:17443"] }
         private_addr: { type: string }
         version: { type: string }
@@ -917,6 +975,15 @@ components:
         - recovery.completed
         - gateway.online
         - gateway.lost
+        - gateway.launched
+        - gateway.enrolled
+        - gateway.released
+        - region.network_ready
+        - region.setup_failed
+        - image.build_started
+        - image.build_progress
+        - image.built
+        - image.deleted
         - plan.changed
         - budget.cap_hit
         - settings.changed
@@ -1061,8 +1128,9 @@ components:
 
     RegionSettings:
       type: object
-      required: [driver, region, enabled, preference_weight, max_instances, instance_types]
+      required: [driver, region, enabled, preference_weight, max_instances, instance_types, gateway]
       properties:
+        gateway: { $ref: "#/components/schemas/RegionGateway" }
         driver: { type: string }
         region: { type: string }
         enabled: { type: boolean }
@@ -1078,6 +1146,78 @@ components:
         max_spot_price:
           type: [number, "null"]
           description: Bid cap per instance-hour. Null follows the market price.
+
+    RegionGateway:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [managed, external]
+          description: |
+            `managed`: the brain creates the network, builds the image and runs an
+            on-demand gateway instance itself; enabling the region is all it takes.
+            Only drivers listed in `Driver.managed_regions` support it.
+            `external`: you deploy the network, image and gateway yourself.
+        instance_type:
+          type: string
+          description: Required for `managed`. The gateway is an on-demand instance, not spot.
+        public_bandwidth_mbps:
+          type: integer
+          minimum: 1
+          description: Required for `managed`. Public bandwidth of the gateway, billed by traffic.
+
+    RegionStatus:
+      type: object
+      required: [driver, region, enabled, gateway_mode, provisioning, stage, last_error, network_ready, image, managed_gateway]
+      properties:
+        driver: { type: string }
+        region: { type: string }
+        enabled: { type: boolean }
+        gateway_mode: { type: string, enum: [managed, external] }
+        provisioning:
+          type: boolean
+          description: A setup step is running in the background.
+        stage:
+          type: string
+          description: What the running step is doing, empty when idle.
+          examples: ["Builder i-6we... (ecs.c7.2xlarge) launched in ap-northeast-1b."]
+        last_error:
+          type: string
+          description: Why the last setup attempt stopped, empty after a successful one.
+        network_ready: { type: boolean }
+        image:
+          oneOf:
+            - $ref: "#/components/schemas/RegionImage"
+            - type: "null"
+        managed_gateway:
+          oneOf:
+            - $ref: "#/components/schemas/RegionGatewayInstance"
+            - type: "null"
+
+    RegionImage:
+      type: object
+      required: [image_id, version, current]
+      properties:
+        image_id: { type: string }
+        version: { type: string }
+        current:
+          type: boolean
+          description: False while a new image for changed workload setups is being built.
+
+    RegionGatewayInstance:
+      type: object
+      required: [id, instance_id, public_ip, private_ip, launched_at, enrolled_at]
+      properties:
+        id: { type: string }
+        instance_id: { type: string }
+        public_ip: { type: string }
+        private_ip: { type: string }
+        launched_at: { type: string, format: date-time }
+        enrolled_at:
+          type: [string, "null"]
+          format: date-time
+          description: Null until the gateway has fetched its credentials from the brain.
 
     BudgetSettings:
       type: object
@@ -1143,9 +1283,16 @@ components:
           minimum: 0
           maximum: 1
           description: Share of peak concurrency replica B must carry alone while A recovers.
+        setup:
+          type: string
+          description: |
+            Shell script run as root when the brain builds an image for a managed region,
+            for example to install the service or pull its container image. Changing it
+            rebuilds the images of all managed regions and rolls the instances over.
 
     ImageSettings:
       type: object
+      description: The brain writes the entries of managed regions itself after each image build.
       required: [driver, region, image_id, version]
       properties:
         driver: { type: string }
@@ -1221,12 +1368,16 @@ components:
 
     Driver:
       type: object
-      required: [name, regions]
+      required: [name, regions, managed_regions]
       properties:
         name: { type: string }
         regions:
           type: array
+          description: Every region the account can launch in.
           items: { type: string }
+        managed_regions:
+          type: boolean
+          description: The driver creates networks and images, so its regions can use a managed gateway.
 
     Offering:
       type: object

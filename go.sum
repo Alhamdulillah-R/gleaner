@@ -46,6 +46,8 @@ github.com/alibabacloud-go/tea-utils/v2 v2.0.6/go.mod h1:qxn986l+q33J5VkialKMqT/
 github.com/alibabacloud-go/tea-utils/v2 v2.0.9/go.mod h1:qxn986l+q33J5VkialKMqT/TTs3E+U9MJpd001iWQ9I=
 github.com/alibabacloud-go/tea-utils/v2 v2.0.10 h1:3BEGvcB9wBDHCvt7Zn0MEudkDroYdboYjJS45A7FlZY=
 github.com/alibabacloud-go/tea-utils/v2 v2.0.10/go.mod h1:qxn986l+q33J5VkialKMqT/TTs3E+U9MJpd001iWQ9I=
+github.com/alibabacloud-go/vpc-20160428/v7 v7.5.0 h1:eaW6cFsWx8fFXINGKVraCtUoyAIudQTnbn91bkf0eJw=
+github.com/alibabacloud-go/vpc-20160428/v7 v7.5.0/go.mod h1:2+JVAdalethxFJaDop9r8VHUg/+O0RsdpPcfH//5PHU=
 github.com/aliyun/credentials-go v1.1.2/go.mod h1:ozcZaMR5kLM7pwtCMEpVmQ242suV6qTJya2bDq4X1Tw=
 github.com/aliyun/credentials-go v1.3.1/go.mod h1:8jKYhQuDawt8x2+fusqa1Y6mPxemTsBEN04dgcAcYz0=
 github.com/aliyun/credentials-go v1.3.6/go.mod h1:1LxUuX7L5YrZUWzBrRyk0SwSdH4OmPrib8NVePL3fxM=

@@ -78,6 +78,14 @@ CREATE TABLE IF NOT EXISTS samples (
 	value  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS samples_name_at ON samples (name, at);
+CREATE TABLE IF NOT EXISTS managed_gateways (
+	id   TEXT PRIMARY KEY,
+	body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS built_images (
+	id   TEXT PRIMARY KEY,
+	body TEXT NOT NULL
+);
 `)
 	if err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
@@ -463,6 +471,98 @@ func (s *store) setKV(ctx context.Context, key, value string) error {
 		return fmt.Errorf("store: write %s: %w", key, err)
 	}
 	return nil
+}
+
+func (s *store) saveManagedGateway(ctx context.Context, g managedGateway) error {
+	body, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.db.ExecContext(ctx, `INSERT INTO managed_gateways (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body`, g.ID, string(body))
+	if err != nil {
+		return fmt.Errorf("store: save managed gateway %s: %w", g.ID, err)
+	}
+	return nil
+}
+
+func (s *store) deleteManagedGateway(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM managed_gateways WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete managed gateway %s: %w", id, err)
+	}
+	return nil
+}
+
+func (s *store) managedGateways(ctx context.Context) ([]managedGateway, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT body FROM managed_gateways`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list managed gateways: %w", err)
+	}
+	defer closeRows(rows)
+
+	var list []managedGateway
+	for rows.Next() {
+		var body string
+		err = rows.Scan(&body)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan managed gateway: %w", err)
+		}
+
+		var g managedGateway
+		err = json.Unmarshal([]byte(body), &g)
+		if err != nil {
+			return nil, fmt.Errorf("store: decode managed gateway: %w", err)
+		}
+		list = append(list, g)
+	}
+	return list, rows.Err()
+}
+
+func (s *store) saveBuiltImage(ctx context.Context, img ImageSettings) error {
+	body, err := json.Marshal(img)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.db.ExecContext(ctx, `INSERT INTO built_images (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body`, img.ImageID, string(body))
+	if err != nil {
+		return fmt.Errorf("store: save built image %s: %w", img.ImageID, err)
+	}
+	return nil
+}
+
+func (s *store) deleteBuiltImage(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM built_images WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete built image %s: %w", id, err)
+	}
+	return nil
+}
+
+func (s *store) builtImages(ctx context.Context) ([]ImageSettings, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT body FROM built_images`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list built images: %w", err)
+	}
+	defer closeRows(rows)
+
+	var list []ImageSettings
+	for rows.Next() {
+		var body string
+		err = rows.Scan(&body)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan built image: %w", err)
+		}
+
+		var img ImageSettings
+		err = json.Unmarshal([]byte(body), &img)
+		if err != nil {
+			return nil, fmt.Errorf("store: decode built image: %w", err)
+		}
+		list = append(list, img)
+	}
+	return list, rows.Err()
 }
 
 /**

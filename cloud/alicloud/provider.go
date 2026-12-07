@@ -17,6 +17,7 @@ import (
 	openapiutil "github.com/alibabacloud-go/darabonba-openapi/v2/utils"
 	ecs "github.com/alibabacloud-go/ecs-20140526/v7/client"
 	"github.com/alibabacloud-go/tea/dara"
+	vpc "github.com/alibabacloud-go/vpc-20160428/v7/client"
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
 )
@@ -38,25 +39,31 @@ func init() {
 type Config struct {
 	AccessKeyID     string `json:"access_key_id"`
 	AccessKeySecret string `json:"access_key_secret"`
-	// 保护期小时数, 只能是 0 或 1
+	// spot 保护期小时数, 只能是 0 或 1
 	SpotDurationHours *int             `json:"spot_duration_hours"`
 	SystemDisk        SystemDiskConfig `json:"system_disk"`
-	// 地域 ID -> 该地域的网络和机型
+	// 候选机型, 地域里没单独写时用这份
+	InstanceTypes []string `json:"instance_types"`
+	// 做镜像用的公共镜像族, 例如 acs:ubuntu_24_04_x64
+	BaseImageFamily string `json:"base_image_family"`
+	// 做镜像的临时机机型
+	BuilderInstanceType string `json:"builder_instance_type"`
+	// 单独配置的地域; 没写网络的地域由 EnsureNetwork 自动建
 	Regions map[string]RegionConfig `json:"regions"`
 }
 
 type SystemDiskConfig struct {
-	Category string `json:"category"`
-	SizeGiB  int    `json:"size_gib"`
+	// 按偏好排序, 每个机型用它支持的第一种
+	Categories []string `json:"categories"`
+	SizeGiB    int      `json:"size_gib"`
 }
 
 type RegionConfig struct {
+	// 手动建好的网络, 和 vswitches 一起填
 	SecurityGroupID string `json:"security_group_id"`
-	// 可用区 -> 交换机, 只在这些可用区开机
+	// 可用区 -> 交换机
 	VSwitches     map[string]string `json:"vswitches"`
 	InstanceTypes []string          `json:"instance_types"`
-	// 公网出带宽 Mbps, 0 表示不分配公网 IP
-	InternetMaxBandwidthOut int `json:"internet_max_bandwidth_out"`
 }
 
 type instanceSpec struct {
@@ -65,22 +72,34 @@ type instanceSpec struct {
 	arch      string
 }
 
+// 一个地域里开机用的网络
+type network struct {
+	securityGroupID string
+	// 可用区 -> 交换机
+	vswitches map[string]string
+}
+
 /**
- * Provider 用阿里云 ECS OpenAPI 开关抢占式实例。
+ * Provider 用阿里云 ECS 和 VPC OpenAPI 管实例、网络和镜像。
  */
 type Provider struct {
-	cfg     Config
-	clients map[string]*ecs.Client
+	cfg Config
 
-	mu sync.Mutex
+	mu         sync.Mutex
+	ecsClients map[string]*ecs.Client
+	vpcClients map[string]*vpc.Client
+	regionIDs  []string
+	networks   map[string]network
 	// 机型规格不会变, 查过一次就记住
 	specs map[string]instanceSpec
+	// 地域/可用区/机型 -> 选中的系统盘类型
+	diskCategories map[string]string
 	// 实例 ID -> 地域, 删除时要按地域调用
 	regionOf map[string]string
 }
 
 /**
- * New 校验配置并给每个地域建一个 ECS client。
+ * New 校验配置, client 按地域在第一次用到时建。
  */
 func New(raw json.RawMessage) (*Provider, error) {
 	cfg := Config{}
@@ -95,22 +114,19 @@ func New(raw json.RawMessage) (*Provider, error) {
 	}
 
 	p := &Provider{
-		cfg:      cfg,
-		clients:  map[string]*ecs.Client{},
-		specs:    map[string]instanceSpec{},
-		regionOf: map[string]string{},
+		cfg:            cfg,
+		ecsClients:     map[string]*ecs.Client{},
+		vpcClients:     map[string]*vpc.Client{},
+		networks:       map[string]network{},
+		specs:          map[string]instanceSpec{},
+		diskCategories: map[string]string{},
+		regionOf:       map[string]string{},
 	}
 
-	for region := range cfg.Regions {
-		client, err := ecs.NewClient(&openapiutil.Config{
-			AccessKeyId:     dara.String(cfg.AccessKeyID),
-			AccessKeySecret: dara.String(cfg.AccessKeySecret),
-			RegionId:        dara.String(region),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("alicloud: client for %s: %w", region, err)
+	for region, rc := range cfg.Regions {
+		if rc.SecurityGroupID != "" {
+			p.networks[region] = network{securityGroupID: rc.SecurityGroupID, vswitches: rc.VSwitches}
 		}
-		p.clients[region] = client
 	}
 	return p, nil
 }
@@ -126,28 +142,25 @@ func validate(cfg Config) error {
 	} else if *cfg.SpotDurationHours != 0 && *cfg.SpotDurationHours != 1 {
 		errs = append(errs, errors.New("spot_duration_hours must be 0 or 1"))
 	}
-	if cfg.SystemDisk.Category == "" {
-		errs = append(errs, errors.New("system_disk.category is required"))
+	if len(cfg.SystemDisk.Categories) == 0 {
+		errs = append(errs, errors.New("system_disk.categories must not be empty, for example [\"cloud_essd_entry\", \"cloud_auto\", \"cloud_essd\"]"))
 	}
 	if cfg.SystemDisk.SizeGiB < 20 {
 		errs = append(errs, errors.New("system_disk.size_gib must be at least 20"))
 	}
-	if len(cfg.Regions) == 0 {
-		errs = append(errs, errors.New("regions must not be empty"))
+	if len(cfg.InstanceTypes) == 0 {
+		errs = append(errs, errors.New("instance_types must not be empty"))
+	}
+	if cfg.BaseImageFamily == "" {
+		errs = append(errs, errors.New("base_image_family is required, for example acs:ubuntu_24_04_x64"))
+	}
+	if cfg.BuilderInstanceType == "" {
+		errs = append(errs, errors.New("builder_instance_type is required"))
 	}
 
 	for region, rc := range cfg.Regions {
-		if rc.SecurityGroupID == "" {
-			errs = append(errs, fmt.Errorf("regions.%s.security_group_id is required", region))
-		}
-		if len(rc.VSwitches) == 0 {
-			errs = append(errs, fmt.Errorf("regions.%s.vswitches must not be empty", region))
-		}
-		if len(rc.InstanceTypes) == 0 {
-			errs = append(errs, fmt.Errorf("regions.%s.instance_types must not be empty", region))
-		}
-		if rc.InternetMaxBandwidthOut < 0 {
-			errs = append(errs, fmt.Errorf("regions.%s.internet_max_bandwidth_out must not be negative", region))
+		if (rc.SecurityGroupID == "") != (len(rc.VSwitches) == 0) {
+			errs = append(errs, fmt.Errorf("regions.%s: set security_group_id and vswitches together, or neither to let gleaner create the network", region))
 		}
 	}
 
@@ -157,34 +170,120 @@ func validate(cfg Config) error {
 	return nil
 }
 
-func (p *Provider) Regions(ctx context.Context) ([]string, error) {
-	regions := slices.Collect(maps.Keys(p.cfg.Regions))
-	slices.Sort(regions)
-	return regions, nil
+func (p *Provider) ecs(region string) (*ecs.Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	client, ok := p.ecsClients[region]
+	if ok {
+		return client, nil
+	}
+
+	client, err := ecs.NewClient(p.openapiConfig(region))
+	if err != nil {
+		return nil, fmt.Errorf("alicloud: ecs client for %s: %w", region, err)
+	}
+	p.ecsClients[region] = client
+	return client, nil
+}
+
+func (p *Provider) vpc(region string) (*vpc.Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	client, ok := p.vpcClients[region]
+	if ok {
+		return client, nil
+	}
+
+	client, err := vpc.NewClient(p.openapiConfig(region))
+	if err != nil {
+		return nil, fmt.Errorf("alicloud: vpc client for %s: %w", region, err)
+	}
+	p.vpcClients[region] = client
+	return client, nil
+}
+
+func (p *Provider) openapiConfig(region string) *openapiutil.Config {
+	return &openapiutil.Config{
+		AccessKeyId:     dara.String(p.cfg.AccessKeyID),
+		AccessKeySecret: dara.String(p.cfg.AccessKeySecret),
+		RegionId:        dara.String(region),
+	}
 }
 
 /**
- * Offerings 列出配置的机型在各可用区有货的 spot 报价。
+ * Regions 返回账号能开 ECS 的所有地域。
  */
-func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offering, error) {
-	rc, client, err := p.region(region)
+func (p *Provider) Regions(ctx context.Context) ([]string, error) {
+	p.mu.Lock()
+	cached := p.regionIDs
+	p.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+
+	client, err := p.ecs("cn-hangzhou")
 	if err != nil {
 		return nil, err
 	}
 
-	specs, err := p.instanceSpecs(ctx, client, rc.InstanceTypes)
+	resp, err := client.DescribeRegionsWithContext(ctx, &ecs.DescribeRegionsRequest{}, &dara.RuntimeOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("alicloud: DescribeRegions: %w", err)
+	}
+
+	var regions []string
+	if resp.Body.Regions != nil {
+		for _, r := range resp.Body.Regions.Region {
+			if dara.StringValue(r.Status) == "available" {
+				regions = append(regions, dara.StringValue(r.RegionId))
+			}
+		}
+	}
+	slices.Sort(regions)
+
+	p.mu.Lock()
+	p.regionIDs = regions
+	p.mu.Unlock()
+	return regions, nil
+}
+
+func (p *Provider) instanceTypes(region string) []string {
+	rc, ok := p.cfg.Regions[region]
+	if ok && len(rc.InstanceTypes) > 0 {
+		return rc.InstanceTypes
+	}
+	return p.cfg.InstanceTypes
+}
+
+/**
+ * Offerings 列出候选机型在各可用区有货的 spot 报价, 地域的网络要先建好。
+ */
+func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offering, error) {
+	net, err := p.network(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	client, err := p.ecs(region)
+	if err != nil {
+		return nil, err
+	}
+
+	types := p.instanceTypes(region)
+	specs, err := p.instanceSpecs(ctx, client, types)
 	if err != nil {
 		return nil, err
 	}
 
 	type pair struct{ zone, instanceType string }
 	var pairs []pair
-	for _, zone := range slices.Sorted(maps.Keys(rc.VSwitches)) {
-		stocked, err := p.stockedTypes(ctx, client, region, zone)
+	for _, zone := range slices.Sorted(maps.Keys(net.vswitches)) {
+		stocked, err := p.stockedTypes(ctx, client, region, zone, *p.cfg.SpotDurationHours)
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range rc.InstanceTypes {
+		for _, t := range types {
 			if stocked[t] {
 				pairs = append(pairs, pair{zone, t})
 			}
@@ -200,6 +299,16 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
+
+			_, found, err := p.diskCategory(ctx, client, region, pr.zone, pr.instanceType, true)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			if !found {
+				log.Printf("[Warning] alicloud: %s in %s supports none of the system disk categories %v, skipped", pr.instanceType, pr.zone, p.cfg.SystemDisk.Categories)
+				return
+			}
 
 			price, currency, found, err := p.spotPrice(ctx, client, region, pr.zone, pr.instanceType)
 			if err != nil {
@@ -305,14 +414,14 @@ func goArch(cpuArchitecture string) (string, error) {
 /**
  * stockedTypes 返回某个可用区里按量 spot 有货的机型。
  */
-func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region, zone string) (map[string]bool, error) {
+func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region, zone string, spotDuration int) (map[string]bool, error) {
 	resp, err := client.DescribeAvailableResourceWithContext(ctx, &ecs.DescribeAvailableResourceRequest{
 		RegionId:            dara.String(region),
 		ZoneId:              dara.String(zone),
 		DestinationResource: dara.String("InstanceType"),
 		InstanceChargeType:  dara.String("PostPaid"),
 		SpotStrategy:        dara.String("SpotAsPriceGo"),
-		SpotDuration:        dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SpotDuration:        dara.Int32(int32(spotDuration)),
 	}, &dara.RuntimeOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("alicloud: DescribeAvailableResource %s: %w", zone, err)
@@ -339,6 +448,67 @@ func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region,
 		}
 	}
 	return stocked, nil
+}
+
+/**
+ * diskCategory 选机型在这个可用区支持的第一种系统盘, 一种都不支持时 found 为 false。
+ */
+func (p *Provider) diskCategory(ctx context.Context, client *ecs.Client, region, zone, instanceType string, spot bool) (string, bool, error) {
+	key := region + "/" + zone + "/" + instanceType
+	p.mu.Lock()
+	category, ok := p.diskCategories[key]
+	p.mu.Unlock()
+	if ok {
+		return category, category != "", nil
+	}
+
+	req := &ecs.DescribeAvailableResourceRequest{
+		RegionId:            dara.String(region),
+		ZoneId:              dara.String(zone),
+		InstanceType:        dara.String(instanceType),
+		DestinationResource: dara.String("SystemDisk"),
+		InstanceChargeType:  dara.String("PostPaid"),
+	}
+	if spot {
+		req.SpotStrategy = dara.String("SpotAsPriceGo")
+	}
+
+	resp, err := client.DescribeAvailableResourceWithContext(ctx, req, &dara.RuntimeOptions{})
+	if err != nil {
+		return "", false, fmt.Errorf("alicloud: system disks of %s in %s: %w", instanceType, zone, err)
+	}
+
+	supported := map[string]bool{}
+	if resp.Body.AvailableZones != nil {
+		for _, z := range resp.Body.AvailableZones.AvailableZone {
+			if z.AvailableResources == nil {
+				continue
+			}
+			for _, r := range z.AvailableResources.AvailableResource {
+				if dara.StringValue(r.Type) != "SystemDisk" || r.SupportedResources == nil {
+					continue
+				}
+				for _, s := range r.SupportedResources.SupportedResource {
+					if dara.StringValue(s.Status) == "Available" {
+						supported[dara.StringValue(s.Value)] = true
+					}
+				}
+			}
+		}
+	}
+
+	category = ""
+	for _, c := range p.cfg.SystemDisk.Categories {
+		if supported[c] {
+			category = c
+			break
+		}
+	}
+
+	p.mu.Lock()
+	p.diskCategories[key] = category
+	p.mu.Unlock()
+	return category, category != "", nil
 }
 
 /**
@@ -377,32 +547,41 @@ func (p *Provider) spotPrice(ctx context.Context, client *ecs.Client, region, zo
 }
 
 /**
- * Launch 按量开一台抢占式实例, 被中断时直接释放。
+ * Launch 开一台实例: 默认是被中断时直接释放的 spot, OnDemand 时是按量付费的普通实例。
  */
 func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Instance, error) {
-	rc, client, err := p.region(spec.Region)
+	net, err := p.network(ctx, spec.Region)
 	if err != nil {
 		return cloud.Instance{}, err
 	}
 
-	vswitch, ok := rc.VSwitches[spec.Zone]
+	vswitch, ok := net.vswitches[spec.Zone]
 	if !ok {
-		return cloud.Instance{}, fmt.Errorf("alicloud: zone %s has no vswitch configured", spec.Zone)
+		return cloud.Instance{}, fmt.Errorf("alicloud: zone %s has no vswitch", spec.Zone)
+	}
+
+	client, err := p.ecs(spec.Region)
+	if err != nil {
+		return cloud.Instance{}, err
+	}
+	category, found, err := p.diskCategory(ctx, client, spec.Region, spec.Zone, spec.InstanceType, !spec.OnDemand)
+	if err != nil {
+		return cloud.Instance{}, err
+	}
+	if !found {
+		return cloud.Instance{}, fmt.Errorf("alicloud: %s in %s supports none of the system disk categories %v", spec.InstanceType, spec.Zone, p.cfg.SystemDisk.Categories)
 	}
 
 	req := &ecs.RunInstancesRequest{
-		RegionId:                 dara.String(spec.Region),
-		ZoneId:                   dara.String(spec.Zone),
-		InstanceType:             dara.String(spec.InstanceType),
-		ImageId:                  dara.String(spec.Image),
-		SecurityGroupId:          dara.String(rc.SecurityGroupID),
-		VSwitchId:                dara.String(vswitch),
-		InstanceChargeType:       dara.String("PostPaid"),
-		SpotStrategy:             dara.String("SpotAsPriceGo"),
-		SpotDuration:             dara.Int32(int32(*p.cfg.SpotDurationHours)),
-		SpotInterruptionBehavior: dara.String("Terminate"),
+		RegionId:           dara.String(spec.Region),
+		ZoneId:             dara.String(spec.Zone),
+		InstanceType:       dara.String(spec.InstanceType),
+		ImageId:            dara.String(spec.Image),
+		SecurityGroupId:    dara.String(net.securityGroupID),
+		VSwitchId:          dara.String(vswitch),
+		InstanceChargeType: dara.String("PostPaid"),
 		SystemDisk: &ecs.RunInstancesRequestSystemDisk{
-			Category: dara.String(p.cfg.SystemDisk.Category),
+			Category: dara.String(category),
 			Size:     dara.String(strconv.Itoa(p.cfg.SystemDisk.SizeGiB)),
 		},
 		InstanceName: dara.String("gleaner"),
@@ -411,13 +590,20 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 		ClientToken:  dara.String(rand.Text()),
 	}
 
-	if spec.MaxPricePerHour > 0 {
-		req.SpotStrategy = dara.String("SpotWithPriceLimit")
-		req.SpotPriceLimit = dara.Float32(float32(spec.MaxPricePerHour))
+	if spec.OnDemand {
+		req.SpotStrategy = dara.String("NoSpot")
+	} else {
+		req.SpotStrategy = dara.String("SpotAsPriceGo")
+		req.SpotDuration = dara.Int32(int32(*p.cfg.SpotDurationHours))
+		req.SpotInterruptionBehavior = dara.String("Terminate")
+		if spec.MaxPricePerHour > 0 {
+			req.SpotStrategy = dara.String("SpotWithPriceLimit")
+			req.SpotPriceLimit = dara.Float32(float32(spec.MaxPricePerHour))
+		}
 	}
-	if rc.InternetMaxBandwidthOut > 0 {
+	if spec.PublicBandwidthMbps > 0 {
 		req.InternetChargeType = dara.String("PayByTraffic")
-		req.InternetMaxBandwidthOut = dara.Int32(int32(rc.InternetMaxBandwidthOut))
+		req.InternetMaxBandwidthOut = dara.Int32(int32(spec.PublicBandwidthMbps))
 	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Tags)) {
 		req.Tag = append(req.Tag, &ecs.RunInstancesRequestTag{
@@ -426,23 +612,10 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 		})
 	}
 
-	resp, err := client.RunInstancesWithContext(ctx, req, &dara.RuntimeOptions{})
+	id, err := p.runInstance(ctx, spec.Region, req)
 	if err != nil {
-		return cloud.Instance{}, fmt.Errorf("alicloud: RunInstances: %w", err)
+		return cloud.Instance{}, err
 	}
-
-	var ids []*string
-	if resp.Body.InstanceIdSets != nil {
-		ids = resp.Body.InstanceIdSets.InstanceIdSet
-	}
-	if len(ids) != 1 {
-		return cloud.Instance{}, fmt.Errorf("alicloud: RunInstances returned %d instances (request %s)", len(ids), dara.StringValue(resp.Body.RequestId))
-	}
-
-	id := dara.StringValue(ids[0])
-	p.mu.Lock()
-	p.regionOf[id] = spec.Region
-	p.mu.Unlock()
 
 	inst := cloud.Instance{
 		ID:           id,
@@ -454,6 +627,35 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 		Tags:         maps.Clone(spec.Tags),
 	}
 	return inst, nil
+}
+
+/**
+ * runInstance 调 RunInstances 开一台并记下它的地域。
+ */
+func (p *Provider) runInstance(ctx context.Context, region string, req *ecs.RunInstancesRequest) (string, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := client.RunInstancesWithContext(ctx, req, &dara.RuntimeOptions{})
+	if err != nil {
+		return "", fmt.Errorf("alicloud: RunInstances: %w", err)
+	}
+
+	var ids []*string
+	if resp.Body.InstanceIdSets != nil {
+		ids = resp.Body.InstanceIdSets.InstanceIdSet
+	}
+	if len(ids) != 1 {
+		return "", fmt.Errorf("alicloud: RunInstances returned %d instances (request %s)", len(ids), dara.StringValue(resp.Body.RequestId))
+	}
+
+	id := dara.StringValue(ids[0])
+	p.mu.Lock()
+	p.regionOf[id] = region
+	p.mu.Unlock()
+	return id, nil
 }
 
 /**
@@ -472,14 +674,9 @@ func (p *Provider) Terminate(ctx context.Context, ids []string) error {
 			continue
 		}
 
-		_, err := p.clients[region].DeleteInstancesWithContext(ctx, &ecs.DeleteInstancesRequest{
-			RegionId:              dara.String(region),
-			InstanceId:            dara.StringSlice([]string{id}),
-			Force:                 dara.Bool(true),
-			TerminateSubscription: dara.Bool(false),
-		}, &dara.RuntimeOptions{})
-		if err != nil && errorCode(err) != "InvalidInstanceId.NotFound" {
-			errs = append(errs, fmt.Errorf("alicloud: DeleteInstances %s: %w", id, err))
+		err := p.deleteInstance(ctx, region, id)
+		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
 
@@ -490,10 +687,28 @@ func (p *Provider) Terminate(ctx context.Context, ids []string) error {
 	return errors.Join(errs...)
 }
 
+func (p *Provider) deleteInstance(ctx context.Context, region, id string) error {
+	client, err := p.ecs(region)
+	if err != nil {
+		return err
+	}
+
+	_, err = client.DeleteInstancesWithContext(ctx, &ecs.DeleteInstancesRequest{
+		RegionId:              dara.String(region),
+		InstanceId:            dara.StringSlice([]string{id}),
+		Force:                 dara.Bool(true),
+		TerminateSubscription: dara.Bool(false),
+	}, &dara.RuntimeOptions{})
+	if err != nil && errorCode(err) != "InvalidInstanceId.NotFound" {
+		return fmt.Errorf("alicloud: DeleteInstances %s: %w", id, err)
+	}
+	return nil
+}
+
 /**
- * List 列出所有地域里带这些 tag、还没释放的实例。
+ * List 列出这些地域里带这些 tag、还没释放的实例。
  */
-func (p *Provider) List(ctx context.Context, tags map[string]string) ([]cloud.Instance, error) {
+func (p *Provider) List(ctx context.Context, regions []string, tags map[string]string) ([]cloud.Instance, error) {
 	var filter []*ecs.DescribeInstancesRequestTag
 	for _, k := range slices.Sorted(maps.Keys(tags)) {
 		filter = append(filter, &ecs.DescribeInstancesRequestTag{
@@ -503,7 +718,12 @@ func (p *Provider) List(ctx context.Context, tags map[string]string) ([]cloud.In
 	}
 
 	var list []cloud.Instance
-	for _, region := range slices.Sorted(maps.Keys(p.clients)) {
+	for _, region := range regions {
+		client, err := p.ecs(region)
+		if err != nil {
+			return nil, err
+		}
+
 		token := ""
 		for {
 			req := &ecs.DescribeInstancesRequest{
@@ -515,7 +735,7 @@ func (p *Provider) List(ctx context.Context, tags map[string]string) ([]cloud.In
 				req.NextToken = dara.String(token)
 			}
 
-			resp, err := p.clients[region].DescribeInstancesWithContext(ctx, req, &dara.RuntimeOptions{})
+			resp, err := client.DescribeInstancesWithContext(ctx, req, &dara.RuntimeOptions{})
 			if err != nil {
 				return nil, fmt.Errorf("alicloud: DescribeInstances %s: %w", region, err)
 			}
@@ -572,6 +792,11 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 		privateIP = dara.StringValue(raw.VpcAttributes.PrivateIpAddress.IpAddress[0])
 	}
 
+	publicIP := ""
+	if raw.PublicIpAddress != nil && len(raw.PublicIpAddress.IpAddress) > 0 {
+		publicIP = dara.StringValue(raw.PublicIpAddress.IpAddress[0])
+	}
+
 	tags := map[string]string{}
 	if raw.Tags != nil {
 		for _, t := range raw.Tags.Tag {
@@ -586,6 +811,7 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 		InstanceType: dara.StringValue(raw.InstanceType),
 		State:        state,
 		PrivateIP:    privateIP,
+		PublicIP:     publicIP,
 		LaunchedAt:   launchedAt,
 		Tags:         tags,
 	}
@@ -594,14 +820,6 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 
 func (p *Provider) Close() error {
 	return nil
-}
-
-func (p *Provider) region(region string) (RegionConfig, *ecs.Client, error) {
-	rc, ok := p.cfg.Regions[region]
-	if !ok {
-		return RegionConfig{}, nil, fmt.Errorf("alicloud: region %s is not configured", region)
-	}
-	return rc, p.clients[region], nil
 }
 
 // SDK 的价格是 float32, 按十进制转, 0.012 不会变成 0.012000000104

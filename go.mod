@@ -6,6 +6,7 @@ require (
 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.2.6
 	github.com/alibabacloud-go/ecs-20140526/v7 v7.11.8
 	github.com/alibabacloud-go/tea v1.5.4
+	github.com/alibabacloud-go/vpc-20160428/v7 v7.5.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0
 )

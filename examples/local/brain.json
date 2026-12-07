@@ -27,7 +27,10 @@
         "preference_weight": 1,
         "max_instances": 4,
         "instance_types": [],
-        "max_spot_price": null
+        "max_spot_price": null,
+        "gateway": {
+          "mode": "external"
+        }
       }
     ],
     "budget": {

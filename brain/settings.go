@@ -17,7 +17,7 @@ import (
 /**
  * validateSettings 检查一份设置, 返回所有问题而不是第一个。
  */
-func validateSettings(s SettingsBody, drivers []string) error {
+func validateSettings(s SettingsBody, drivers []string, managedDrivers []string) error {
 	var errs []error
 	bad := func(format string, args ...any) {
 		errs = append(errs, fmt.Errorf(format, args...))
@@ -45,6 +45,22 @@ func validateSettings(s SettingsBody, drivers []string) error {
 		}
 		if r.MaxSpotPrice != nil && *r.MaxSpotPrice <= 0 {
 			bad("%s.max_spot_price must be above 0 or null", p)
+		}
+
+		switch r.Gateway.Mode {
+		case "external":
+		case "managed":
+			if !slices.Contains(managedDrivers, r.Driver) {
+				bad("%s.gateway.mode managed needs a driver that creates networks and images (these do: %v)", p, managedDrivers)
+			}
+			if r.Gateway.InstanceType == "" {
+				bad("%s.gateway.instance_type is required for a managed gateway", p)
+			}
+			if r.Gateway.PublicBandwidthMbps < 1 {
+				bad("%s.gateway.public_bandwidth_mbps must be at least 1 for a managed gateway", p)
+			}
+		default:
+			bad("%s.gateway.mode must be managed or external", p)
 		}
 	}
 
