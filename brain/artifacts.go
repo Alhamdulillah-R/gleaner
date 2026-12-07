@@ -94,49 +94,57 @@ func (b *Brain) handlePutArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sum := hex.EncodeToString(hash.Sum(nil))
-	err = os.Rename(tmp.Name(), filepath.Join(b.artifactDir, sum))
+	a := Artifact{
+		Name:   name,
+		SHA256: hex.EncodeToString(hash.Sum(nil)),
+		Size:   size,
+	}
+	a, err = b.storeArtifact(r.Context(), tmp.Name(), a, fmt.Sprintf("Uploaded %s (%d bytes, sha256 %s).", name, size, a.SHA256[:12]))
 	if err != nil {
-		writeInternal(w, fmt.Errorf("brain: store artifact %s: %w", name, err))
+		writeInternal(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, a)
+}
+
+/**
+ * storeArtifact 把临时文件按 sha256 收进 artifact_dir 并登记, 同名的直接替换, 内容变了用到它的服务会重新部署。
+ */
+func (b *Brain) storeArtifact(ctx context.Context, tmpPath string, a Artifact, message string) (Artifact, error) {
+	err := os.Rename(tmpPath, filepath.Join(b.artifactDir, a.SHA256))
+	if err != nil {
+		return a, fmt.Errorf("brain: store artifact %s: %w", a.Name, err)
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	prev, replaced := b.artifacts[name]
-	a := Artifact{
-		Name:       name,
-		SHA256:     sum,
-		Size:       size,
-		UploadedAt: time.Now().UTC(),
-	}
-	b.artifacts[name] = a
+	a.UploadedAt = time.Now().UTC()
+	prev, replaced := b.artifacts[a.Name]
+	b.artifacts[a.Name] = a
 
-	err = b.saveArtifacts(r.Context())
+	err = b.saveArtifacts(ctx)
 	if err != nil {
-		writeInternal(w, err)
-		return
+		return a, err
 	}
-	if replaced && prev.SHA256 != sum {
+	if replaced && prev.SHA256 != a.SHA256 {
 		b.removeBlob(prev.SHA256)
 	}
 
-	users := b.artifactUsers(name)
+	users := b.artifactUsers(a.Name)
 	b.emit(Event{
 		Type:    "artifact.uploaded",
-		Message: fmt.Sprintf("Uploaded %s (%d bytes, sha256 %s).", name, size, sum[:12]),
+		Message: message,
 		Data:    mustJSON(a),
 	})
-	if replaced && prev.SHA256 != sum && len(users) > 0 {
+	if replaced && prev.SHA256 != a.SHA256 && len(users) > 0 {
 		b.rollout = true
 		b.emit(Event{
 			Type:    "rollout.started",
-			Message: fmt.Sprintf("New content of %s changes %s, updating outdated instances.", name, strings.Join(users, ", ")),
+			Message: fmt.Sprintf("New content of %s changes %s, updating outdated instances.", a.Name, strings.Join(users, ", ")),
 		})
 	}
-
-	writeJSON(w, http.StatusOK, a)
+	return a, nil
 }
 
 /**
@@ -222,6 +230,23 @@ func (b *Brain) saveArtifacts(ctx context.Context) error {
 		return fmt.Errorf("brain: encode artifacts: %w", err)
 	}
 	return b.store.setKV(ctx, "artifacts", string(raw))
+}
+
+/**
+ * cachedBlobs 是 gateway 缓存里还要留着的文件: 现有的上传文件和发给 worker 的 gleaner。
+ */
+func (b *Brain) cachedBlobs() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	keep := []string{}
+	for _, a := range b.artifacts {
+		keep = append(keep, a.SHA256)
+	}
+	for _, bin := range b.binaries {
+		keep = append(keep, bin.sha256)
+	}
+	return keep
 }
 
 /**

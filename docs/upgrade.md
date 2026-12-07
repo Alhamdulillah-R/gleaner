@@ -35,10 +35,13 @@ restarts; only the API and the control loop pause.
 - **Managed gateways** see they run an older binary than the brain and reinstall it in
   place through the cloud's remote command service (`gateway.updated`). Client traffic
   through that gateway stops for about ten seconds.
-- **Images** of every region the brain builds images for are rebuilt (`image.built`,
-  about two minutes per region).
-- **Workers** are then replaced: new workers start from the new image, and the old ones
-  are drained and released once enough new ones are ready (`rollout.completed`).
+- **Workers** are replaced: new workers boot from the region's image, find that its
+  gleaner is not the brain's, download the brain's from their gateway, check its SHA-256
+  and restart into it, which adds a second or two to boot. The old workers are drained and
+  released once enough new ones are ready (`rollout.completed`).
+- **Images** are not rebuilt for a new gleaner. They are rebuilt only when the rest of
+  the image recipe changes (`image.built`, minutes per region, sometimes much longer);
+  no worker is launched in that region until the new image is ready.
 
 Follow it in the console's event list or `GET /api/v1/events`.
 

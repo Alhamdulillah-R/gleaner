@@ -37,6 +37,8 @@ type UserData struct {
 	Replica  string        `json:"replica"`
 	// 这台机器能同时接的请求数, brain 按机型规格算好
 	Slots int `json:"slots"`
+	// 要跑的 gleaner 的 sha256, 镜像里的不是这个版本就先从 gateway 换
+	Gleaner string `json:"gleaner,omitempty"`
 }
 
 /**
@@ -328,6 +330,8 @@ type HeartbeatResponse struct {
 	ClientKeys []string `json:"client_keys"`
 	// 要原地重新部署的实例和新的 Spec
 	Redeploy map[string]workload.Spec `json:"redeploy,omitempty"`
+	// gateway 缓存里还要留着的文件的 sha256, 其余的可以删, 为 nil 时不删
+	Keep []string `json:"keep,omitempty"`
 }
 
 /**

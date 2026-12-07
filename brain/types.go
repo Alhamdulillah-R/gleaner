@@ -37,8 +37,10 @@ type Instance struct {
 	Workload     string        `json:"workload,omitempty"`
 	Replica      string        `json:"replica,omitempty"`
 	// 这台跑着的服务版本
-	Revision          string     `json:"revision,omitempty"`
-	ImageVersion      string     `json:"image_version,omitempty"`
+	Revision     string `json:"revision,omitempty"`
+	ImageVersion string `json:"image_version,omitempty"`
+	// 开机时要它跑的 gleaner 的 sha256
+	Gleaner           string     `json:"gleaner,omitempty"`
 	PrivateIP         string     `json:"private_ip,omitempty"`
 	LaunchedAt        time.Time  `json:"launched_at"`
 	ReadyAt           *time.Time `json:"ready_at,omitempty"`
@@ -140,6 +142,26 @@ type Artifact struct {
 	SHA256     string    `json:"sha256"`
 	Size       int64     `json:"size"`
 	UploadedAt time.Time `json:"uploaded_at"`
+	// 从镜像仓库导入的: 仓库路径、导入时填的镜像和拿到的 digest, 上传的文件没有
+	Source       string `json:"source,omitempty"`
+	SourceImage  string `json:"source_image,omitempty"`
+	SourceDigest string `json:"source_digest,omitempty"`
+}
+
+/**
+ * ImportJob 是一次从镜像仓库导入, 只在内存里, 每个文件名留最近一次。
+ */
+type ImportJob struct {
+	Name  string `json:"name"`
+	Image string `json:"image"`
+	// importing, done, failed
+	State      string     `json:"state"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	// 已写下的字节数和按清单算的总数, 用来显示进度
+	Bytes int64  `json:"bytes"`
+	Total int64  `json:"total"`
+	Error string `json:"error,omitempty"`
 }
 
 /**

@@ -173,6 +173,7 @@ func (b *Brain) adopt(ctx context.Context, driver string, ci cloud.Instance) {
 			Replica:      ci.Tags["gleaner-replica"],
 			Revision:     ci.Tags["gleaner-revision"],
 			ImageVersion: ci.Tags["gleaner-image"],
+			Gleaner:      ci.Tags["gleaner-binary"],
 			PrivateIP:    ci.PrivateIP,
 			LaunchedAt:   ci.LaunchedAt.UTC(),
 		},
@@ -581,6 +582,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		Workload: a.spec,
 		Replica:  a.item.Replica,
 		Slots:    a.item.Slots,
+		Gleaner:  b.binaries[builderPlatform].sha256,
 	})
 	if err != nil {
 		log.Printf("[Error] brain: encode user data: %v", err)
@@ -600,6 +602,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			"gleaner-replica":  a.item.Replica,
 			"gleaner-revision": a.spec.Revision,
 			"gleaner-image":    a.imageVersion,
+			"gleaner-binary":   b.binaries[builderPlatform].sha256,
 		},
 	}
 
@@ -666,6 +669,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			Replica:      a.item.Replica,
 			Revision:     a.spec.Revision,
 			ImageVersion: a.imageVersion,
+			Gleaner:      b.binaries[builderPlatform].sha256,
 			PrivateIP:    ci.PrivateIP,
 			LaunchedAt:   launchedAt,
 		},
@@ -746,11 +750,11 @@ func (b *Brain) upToDate(s Settings, t *tracked) bool {
 }
 
 /**
- * imageCurrent 判断实例是不是用当前镜像开的, 镜像旧了要换机器, 服务旧了原地重新部署就行。
+ * imageCurrent 判断实例是不是用当前镜像和当前 gleaner 开的, 不是就要换机器, 服务旧了原地重新部署就行。
  */
 func (b *Brain) imageCurrent(s Settings, t *tracked) bool {
 	img, _ := imageSettings(s, t.Driver, t.Region)
-	return t.ImageVersion == img.Version
+	return t.ImageVersion == img.Version && t.Gleaner == b.binaries[builderPlatform].sha256
 }
 
 /**

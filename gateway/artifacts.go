@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/wire"
 )
@@ -23,6 +25,20 @@ var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
  * handleArtifact 把上传文件发给本地域的 worker, 本机没有时先从 brain 拉一份缓存下来。
  */
 func (g *Gateway) handleArtifact(w http.ResponseWriter, r *http.Request) {
+	g.serveBlob(w, r, "/internal/v1/artifacts/"+r.PathValue("sha256"))
+}
+
+/**
+ * handleGleaner 把 brain 当前的 gleaner 发给开机的 worker, 和上传文件一样缓存。
+ */
+func (g *Gateway) handleGleaner(w http.ResponseWriter, r *http.Request) {
+	g.serveBlob(w, r, "/internal/v1/binaries/linux/amd64")
+}
+
+/**
+ * serveBlob 按路径里的 sha256 发缓存的文件, 没有就先从 brain 的 from 拉。
+ */
+func (g *Gateway) serveBlob(w http.ResponseWriter, r *http.Request, from string) {
 	_, ok := wire.VerifyToken(g.cfg.Secret, r.Header.Get("X-Gleaner-Token"))
 	if !ok {
 		http.Error(w, "bad token", http.StatusForbidden)
@@ -35,7 +51,7 @@ func (g *Gateway) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path, err := g.cacheArtifact(r.Context(), sum)
+	path, err := g.cacheArtifact(r.Context(), sum, from)
 	if err != nil {
 		log.Printf("[Error] gateway: %v", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -47,9 +63,41 @@ func (g *Gateway) handleArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 /**
- * cacheArtifact 返回缓存里这个文件的路径, 同一个文件同时只拉一次。
+ * pruneCache 删掉缓存里 brain 不再要的文件, 刚拉下来 10 分钟内的不删。
  */
-func (g *Gateway) cacheArtifact(ctx context.Context, sum string) (string, error) {
+func (g *Gateway) pruneCache(keep []string) {
+	entries, err := os.ReadDir(g.cfg.ArtifactDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		log.Printf("[Warning] gateway: read artifact cache: %v", err)
+		return
+	}
+
+	for _, e := range entries {
+		sum := e.Name()
+		if !sha256Pattern.MatchString(sum) || slices.Contains(keep, sum) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < 10*time.Minute {
+			continue
+		}
+
+		err = os.Remove(filepath.Join(g.cfg.ArtifactDir, sum))
+		if err != nil {
+			log.Printf("[Warning] gateway: remove cached %s: %v", sum, err)
+			continue
+		}
+		log.Printf("[Info] gateway: removed cached %s (%d bytes), the brain no longer has it", sum, info.Size())
+	}
+}
+
+/**
+ * cacheArtifact 返回缓存里这个文件的路径, 没有就从 brain 的 from 拉, 同一个文件同时只拉一次。
+ */
+func (g *Gateway) cacheArtifact(ctx context.Context, sum, from string) (string, error) {
 	path := filepath.Join(g.cfg.ArtifactDir, sum)
 
 	g.mu.Lock()
@@ -71,7 +119,7 @@ func (g *Gateway) cacheArtifact(ctx context.Context, sum string) (string, error)
 		return "", fmt.Errorf("gateway: stat artifact %s: %w", sum, err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.cfg.Brain+"/internal/v1/artifacts/"+sum, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.cfg.Brain+from, nil)
 	if err != nil {
 		return "", fmt.Errorf("gateway: build artifact request: %w", err)
 	}

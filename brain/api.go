@@ -44,6 +44,8 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("GET /artifacts", b.handleListArtifacts)
 	api.HandleFunc("PUT /artifacts/{name}", b.handlePutArtifact)
 	api.HandleFunc("DELETE /artifacts/{name}", b.handleDeleteArtifact)
+	api.HandleFunc("POST /artifacts/{name}/import", b.handleImportArtifact)
+	api.HandleFunc("GET /artifacts/imports", b.handleListImports)
 	api.HandleFunc("GET /placement/candidates", b.handleListCandidates)
 	api.HandleFunc("GET /placement/plan", b.handleGetPlan)
 	api.HandleFunc("POST /placement/preview", b.handlePreviewPlan)
@@ -146,6 +148,7 @@ func (b *Brain) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 	resp, terminates := b.heartbeat(hb)
 	resp.ClientKeys = keys
+	resp.Keep = b.cachedBlobs()
 	if len(terminates) > 0 {
 		go func() {
 			for _, a := range terminates {

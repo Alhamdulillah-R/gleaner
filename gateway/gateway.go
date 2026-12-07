@@ -207,6 +207,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /agent/v1/register", g.handleRegister)
 	mux.HandleFunc("POST /agent/v1/reclaim", g.handleReclaim)
 	mux.HandleFunc("GET /agent/v1/artifacts/{sha256}", g.handleArtifact)
+	mux.HandleFunc("GET /agent/v1/gleaner/{sha256}", g.handleGleaner)
 	mux.HandleFunc("POST /agent/v1/deploys", g.handleDeploy)
 	mux.HandleFunc("POST /agent/v1/logs", g.handleLogs)
 
@@ -523,7 +524,7 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 		Region:      g.cfg.Region,
 		PublicAddr:  g.cfg.PublicAddr,
 		PrivateAddr: g.cfg.PrivateAddr,
-		Version:     "dev",
+		Version:     wire.Version(),
 		Workers:     []wire.WorkerReport{},
 		CertSHA256:  g.certSHA256,
 		Traffic:     []wire.WorkloadTraffic{},
@@ -617,6 +618,10 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 		if ok {
 			g.redeploy(wk, spec)
 		}
+	}
+
+	if out.Keep != nil {
+		go g.pruneCache(out.Keep)
 	}
 }
 

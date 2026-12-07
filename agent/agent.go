@@ -55,6 +55,12 @@ func Run(ctx context.Context, driver string) error {
 		return fmt.Errorf("agent: decode user data: %w", err)
 	}
 
+	// 先换成 brain 要的 gleaner, 换了会重新执行自己, 不会回到这里
+	err = updateSelf(ctx, ud.Gateway, ud.Token, ud.Gleaner)
+	if err != nil {
+		return err
+	}
+
 	// 0 号核留给系统
 	cores := runtime.NumCPU() - 1
 	if cores < 1 {

@@ -91,6 +91,22 @@ Either way works; the script decides.
   `GLEANER_ARTIFACTS`. The gateway fetches each file from the brain once and keeps it, so
   a region far from the brain downloads it across the internet only once. Files are kept
   on the worker between deploys and only downloaded again when their content changes.
+  Gateways delete cached files the brain no longer has.
+- **Import it from a registry.** Give the brain the image and, for a private registry,
+  a user and a short-lived token; it pulls the image once and stores it as an artifact in
+  `docker save` format. Workers then get it like an uploaded file and never talk to the
+  registry, so the token can expire.
+
+  ```sh
+  curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+    -d '{"image": "registry.cn-hangzhou.aliyuncs.com/team/turnstile:v3", "username": "...", "password": "..."}' \
+    https://brain.example:17600/api/v1/artifacts/turnstile.tar/import
+  ```
+
+  The image is loaded on the worker both as `.../turnstile:v3` and as `.../turnstile:latest`,
+  so a script can always run `<repository>:latest`. Importing the same repository again,
+  with any tag, replaces the artifact and rolls the workers. `GET /api/v1/artifacts/imports`
+  shows progress.
 
 ## Updating
 

@@ -56,6 +56,8 @@ type Brain struct {
 	// 上传的文件, 按文件名, 内容按 sha256 存在 artifactDir 下
 	artifacts   map[string]Artifact
 	artifactDir string
+	// 从镜像仓库导入的任务, 按文件名留最近一次
+	imports map[string]*importJob
 	// 实例的运行日志, 按实例, 文件在 logDir 下, 锁在 mu 之后拿
 	logMu  sync.Mutex
 	logs   map[string]*instanceLog
@@ -146,6 +148,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 	}
 
 	b.artifacts = map[string]Artifact{}
+	b.imports = map[string]*importJob{}
 	b.artifactDir = cfg.ArtifactDir
 	if b.artifactDir == "" {
 		b.artifactDir = filepath.Join(filepath.Dir(cfg.Database), "artifacts")

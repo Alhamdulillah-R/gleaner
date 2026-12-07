@@ -354,6 +354,66 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /artifacts/{name}/import:
+    post:
+      tags: [artifacts]
+      summary: Import an image from a registry
+      description: |
+        The brain pulls the image for the workers' platform (linux/amd64) in the background and
+        stores it as this artifact, in `docker save` format, so a deploy script loads it with
+        `docker load -i "$GLEANER_ARTIFACTS/<name>"`. The credentials are used for this pull
+        only and are not stored, so short-lived registry tokens work; workers never talk to
+        the registry.
+
+        The image is tagged `<repository>:latest` as well as with the tag it was imported
+        with, so a script can always run `<repository>:latest`. One repository is kept under
+        one name: importing it again, with any tag, replaces that artifact, and workloads
+        using it roll to the new content like after an upload. Importing a repository that is
+        already imported under another name is refused with `already_imported`.
+
+        Follow progress in `GET /artifacts/imports`; the result also shows up as an
+        `artifact.uploaded` or `artifact.import_failed` event.
+      operationId: importArtifact
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImportRequest" }
+      responses:
+        "202":
+          description: Import started.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImportJob" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /artifacts/imports:
+    get:
+      tags: [artifacts]
+      summary: The latest import of each artifact name, newest first
+      description: Kept in memory, so the list is empty after the brain restarts; an import running at that moment is lost and has to be started again.
+      operationId: listImports
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ImportJob" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
   /artifacts/{name}:
     parameters:
       - name: name
@@ -1196,6 +1256,9 @@ components:
           type: [string, "null"]
           description: Workload revision the worker runs; compare with WorkloadStatus.revision.
         image_version: { type: [string, "null"] }
+        gleaner:
+          type: [string, "null"]
+          description: SHA-256 of the gleaner the instance was launched to run. Workers download it from their gateway at boot, so upgrading gleaner replaces workers without rebuilding images.
         private_ip: { type: [string, "null"] }
         launched_at: { type: string, format: date-time }
         ready_at: { type: [string, "null"], format: date-time }
@@ -1388,6 +1451,49 @@ components:
         sha256: { type: string }
         size: { type: integer, format: int64 }
         uploaded_at: { type: string, format: date-time }
+        source:
+          type: string
+          description: Repository it was imported from, such as `registry.cn-hangzhou.aliyuncs.com/team/turnstile`. Missing for uploaded files.
+        source_image:
+          type: string
+          description: The image as given to the import, with its tag or digest.
+        source_digest:
+          type: string
+          description: Digest of the image that was pulled.
+
+    ImportRequest:
+      type: object
+      required: [image]
+      additionalProperties: false
+      properties:
+        image:
+          type: string
+          description: Image reference, such as `registry.cn-hangzhou.aliyuncs.com/team/turnstile:v3` or `nginx@sha256:...`. Without a registry it is Docker Hub.
+        username:
+          type: string
+          description: Registry user. Leave both empty for public images.
+        password:
+          type: string
+          description: Registry password or token, used for this pull only and not stored.
+
+    ImportJob:
+      type: object
+      required: [name, image, state, started_at, bytes, total]
+      properties:
+        name: { type: string }
+        image: { type: string }
+        state: { type: string, enum: [importing, done, failed] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        bytes:
+          type: integer
+          format: int64
+          description: Bytes written so far.
+        total:
+          type: integer
+          format: int64
+          description: Compressed size of the image's config and layers, 0 until the manifest is read. The finished file is slightly larger.
+        error: { type: string }
 
     EventType:
       type: string
@@ -1400,6 +1506,7 @@ components:
         - instance.redeployed
         - deploy.failed
         - artifact.uploaded
+        - artifact.import_failed
         - instance.reclaim_notice
         - instance.draining
         - instance.terminated

@@ -123,7 +123,7 @@ func (b *Brain) job(rk string) *regionJob {
 }
 
 /**
- * imageRecipe 生成做镜像的 setup 脚本, 装 gleaner 和 docker, 版本号是脚本的哈希, gleaner 变了版本就变。
+ * imageRecipe 生成做镜像的 setup 脚本, 装 gleaner、docker 和 make, 版本号是不含 gleaner 版本的脚本哈希。
  */
 func (b *Brain) imageRecipe(driver string) (version string, script string, err error) {
 	install, err := b.nodeInstallScript(driver)
@@ -133,7 +133,8 @@ func (b *Brain) imageRecipe(driver string) (version string, script string, err e
 
 	// 部署脚本常用 docker 和 make, 预装好省得每次开机再装
 	script = install + "\napt-get update -q\napt-get install -y -q docker.io make\nsystemctl enable docker\n"
-	sum := sha256.Sum256([]byte(script))
+	// gleaner 的版本不算进来, worker 开机时会从 gateway 换成当前的, 升级 gleaner 不用重做镜像
+	sum := sha256.Sum256([]byte(strings.ReplaceAll(script, b.binaries[builderPlatform].sha256, "")))
 	return hex.EncodeToString(sum[:])[:12], script, nil
 }
 
