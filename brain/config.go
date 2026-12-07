@@ -14,6 +14,8 @@ type Config struct {
 	// 集群名, 写进实例 tag, brain 只管带这个名字的实例
 	Name   string `json:"name"`
 	Listen string `json:"listen"`
+	// 设置后 API 走 HTTPS
+	TLS *TLSConfig `json:"tls"`
 	// 控制台和 CLI 用的管理员 token
 	AdminToken string `json:"admin_token"`
 	// brain 和 gateway 共用的密钥, 也用来签实例注册 token
@@ -25,6 +27,11 @@ type Config struct {
 	Drivers map[string]json.RawMessage `json:"drivers"`
 	// 第一次启动时写入的设置, 之后以数据库里的为准
 	Settings SettingsBody `json:"settings"`
+}
+
+type TLSConfig struct {
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
 }
 
 /**
@@ -48,6 +55,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.Listen == "" {
 		missing = append(missing, errors.New("listen"))
+	}
+	if cfg.TLS != nil && (cfg.TLS.CertFile == "" || cfg.TLS.KeyFile == "") {
+		missing = append(missing, errors.New("tls.cert_file and tls.key_file"))
 	}
 	if len(cfg.AdminToken) < 16 {
 		missing = append(missing, errors.New("admin_token (at least 16 characters)"))

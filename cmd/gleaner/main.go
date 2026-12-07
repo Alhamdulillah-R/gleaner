@@ -7,10 +7,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/Alhamdulillah-R/gleaner/agent"
 	"github.com/Alhamdulillah-R/gleaner/brain"
+	"github.com/Alhamdulillah-R/gleaner/certs"
 	"github.com/Alhamdulillah-R/gleaner/gateway"
 
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
@@ -37,6 +39,8 @@ func main() {
 		err = runGateway(ctx, os.Args[2:])
 	case "agent":
 		err = runAgent(ctx, os.Args[2:])
+	case "cert":
+		err = runCert(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -52,7 +56,33 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   gleaner brain   -config brain.json
   gleaner gateway -config gateway.json
-  gleaner agent   -driver <cloud driver>`)
+  gleaner agent   -driver <cloud driver>
+  gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key`)
+}
+
+/**
+ * runCert 给 brain 生成自签证书, 打印 gateway 要填的指纹。
+ */
+func runCert(args []string) error {
+	fs := flag.NewFlagSet("cert", flag.ExitOnError)
+	hosts := fs.String("hosts", "", "comma separated IPs and names the brain is reached at")
+	certPath := fs.String("cert", "brain.crt", "certificate output file")
+	keyPath := fs.String("key", "brain.key", "private key output file")
+	err := fs.Parse(args)
+	if err != nil {
+		return err
+	}
+	if *hosts == "" {
+		return fmt.Errorf("cert: -hosts is required")
+	}
+
+	fingerprint, err := certs.Generate(strings.Split(*hosts, ","), *certPath, *keyPath)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("wrote %s and %s\nbrain_cert_sha256: %s\n", *certPath, *keyPath, fingerprint)
+	return nil
 }
 
 func runBrain(ctx context.Context, args []string) error {

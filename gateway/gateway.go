@@ -10,9 +10,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Alhamdulillah-R/gleaner/certs"
 	"github.com/Alhamdulillah-R/gleaner/wire"
 )
 
@@ -23,8 +25,10 @@ type Config struct {
 	ID     string `json:"id"`
 	Driver string `json:"driver"`
 	Region string `json:"region"`
-	// brain 的地址, 例如 http://10.10.1.248:17600
+	// brain 的地址, 例如 https://203.0.113.10:17600
 	Brain string `json:"brain"`
+	// brain 用自签证书时填它的 SHA-256 指纹, 只信任这张证书
+	BrainCertSHA256 string `json:"brain_cert_sha256"`
 	// 和 brain 共用的密钥
 	Secret string `json:"secret"`
 	// 给 agent 注册用的监听地址
@@ -56,6 +60,9 @@ func LoadConfig(path string) (*Config, error) {
 	if len(cfg.Secret) < 16 {
 		return nil, fmt.Errorf("gateway: config %s needs a secret of at least 16 characters", path)
 	}
+	if cfg.BrainCertSHA256 != "" && !strings.HasPrefix(cfg.Brain, "https://") {
+		return nil, fmt.Errorf("gateway: config %s pins a brain certificate but brain %s is not https", path, cfg.Brain)
+	}
 	return &cfg, nil
 }
 
@@ -75,8 +82,11 @@ type worker struct {
  * Gateway 是一个地域的入口: 收 agent 注册, 做健康检查, 向 brain 报心跳。
  */
 type Gateway struct {
-	cfg    *Config
+	cfg *Config
+	// 健康检查用
 	client *http.Client
+	// 心跳用, 自签证书时按指纹校验
+	brainClient *http.Client
 
 	mu      sync.Mutex
 	workers map[string]*worker
@@ -87,12 +97,18 @@ type Gateway struct {
 }
 
 func New(cfg *Config) *Gateway {
+	brainClient := &http.Client{Timeout: 5 * time.Second}
+	if cfg.BrainCertSHA256 != "" {
+		brainClient = certs.PinnedClient(strings.ToLower(cfg.BrainCertSHA256), 5*time.Second)
+	}
+
 	return &Gateway{
-		cfg:      cfg,
-		client:   &http.Client{Timeout: 5 * time.Second},
-		workers:  map[string]*worker{},
-		nonces:   map[string]string{},
-		finished: map[string]bool{},
+		cfg:         cfg,
+		client:      &http.Client{Timeout: 5 * time.Second},
+		brainClient: brainClient,
+		workers:     map[string]*worker{},
+		nonces:      map[string]string{},
+		finished:    map[string]bool{},
 	}
 }
 
@@ -382,7 +398,7 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 	req.Header.Set("Authorization", "Bearer "+g.cfg.Secret)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := g.client.Do(req)
+	resp, err := g.brainClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("[Warning] gateway: heartbeat: %v", err)

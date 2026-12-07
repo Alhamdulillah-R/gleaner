@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Alhamdulillah-R/gleaner/certs"
 	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/optimizer"
 	"github.com/Alhamdulillah-R/gleaner/wire"
@@ -149,10 +150,22 @@ func (b *Brain) Run(ctx context.Context) error {
 	}
 
 	serveErr := make(chan error, 1)
-	go func() {
-		log.Printf("[Info] brain: listening on %s", b.cfg.Listen)
-		serveErr <- server.ListenAndServe()
-	}()
+	if b.cfg.TLS != nil {
+		fingerprint, err := certs.FileFingerprint(b.cfg.TLS.CertFile)
+		if err != nil {
+			return err
+		}
+
+		go func() {
+			log.Printf("[Info] brain: listening on https://%s, certificate sha256 %s", b.cfg.Listen, fingerprint)
+			serveErr <- server.ListenAndServeTLS(b.cfg.TLS.CertFile, b.cfg.TLS.KeyFile)
+		}()
+	} else {
+		go func() {
+			log.Printf("[Info] brain: listening on http://%s", b.cfg.Listen)
+			serveErr <- server.ListenAndServe()
+		}()
+	}
 
 	b.reconcile(ctx)
 
