@@ -57,7 +57,7 @@ type RegisterRequest struct {
 	Capacity int `json:"capacity"`
 	// 整机负载, 没采到时为 nil
 	Load *MachineLoad `json:"load,omitempty"`
-	// deploy() 失败时的错误和脚本输出末尾, 带上它就不再接活
+	// 部署脚本失败时的错误和输出末尾, 带上它就不再接活
 	DeployError string `json:"deploy_error,omitempty"`
 }
 
@@ -201,7 +201,7 @@ type WorkerReport struct {
 	Replica    string      `json:"replica"`
 	Revision   string      `json:"revision"`
 	State      WorkerState `json:"state"`
-	// deploy() 失败时的错误和脚本输出末尾
+	// 部署脚本失败时的错误和输出末尾
 	DeployError  string     `json:"deploy_error,omitempty"`
 	Addr         string     `json:"addr"`
 	Capacity     int        `json:"capacity"`

@@ -116,8 +116,8 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 			bad("%s.name %q is used twice", p, sc.Name)
 		}
 		scripts[sc.Name] = true
-		if !strings.Contains(sc.Script, "def deploy(") {
-			bad("%s.script must define deploy()", p)
+		if strings.TrimSpace(sc.Script) == "" {
+			bad("%s.script is empty", p)
 		}
 	}
 	names := map[string]bool{}
@@ -136,8 +136,8 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 			bad("%s: set either script or script_name, not both", p)
 		case w.ScriptName != "" && !scripts[w.ScriptName]:
 			bad("%s.script_name %q is not in scripts", p, w.ScriptName)
-		case w.ScriptName == "" && !strings.Contains(w.Script, "def deploy("):
-			bad("%s.script must define deploy()", p)
+		case w.ScriptName == "" && strings.TrimSpace(w.Script) == "":
+			bad("%s: set script or script_name", p)
 		}
 		for k := range w.Env {
 			switch {
@@ -291,6 +291,23 @@ func (m MachinePolicy) rejects(off cloud.Offering) string {
 		}
 	}
 	return ""
+}
+
+/**
+ * fillEmpty 把没填的列表和 map 换成空的, API 里它们总是数组和对象, 不是 null。
+ */
+func fillEmpty(s *SettingsBody) {
+	if s.Scripts == nil {
+		s.Scripts = []SharedScript{}
+	}
+	for i := range s.Workloads {
+		if s.Workloads[i].Env == nil {
+			s.Workloads[i].Env = map[string]string{}
+		}
+		if s.Workloads[i].Artifacts == nil {
+			s.Workloads[i].Artifacts = []string{}
+		}
+	}
 }
 
 /**

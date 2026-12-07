@@ -50,7 +50,7 @@ type Brain struct {
 	binaries map[string]binaryFile
 	// 按 "地域/可用区/机型"
 	launchBackoff map[string]*launchBackoff
-	// 按服务名, 当前版本 deploy() 失败过就不再开机和重新部署
+	// 按服务名, 当前版本部署失败过就不再开机和重新部署
 	deployFailures map[string]*DeployFailure
 	// 上传的文件, 按文件名, 内容按 sha256 存在 artifactDir 下
 	artifacts   map[string]Artifact
@@ -183,6 +183,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 			return nil, errors.Join(err, b.closeProviders(), st.close())
 		}
 	}
+	fillEmpty(&settings.SettingsBody)
 	b.settings = settings
 
 	raw, found, err := st.getKV(ctx, "control")

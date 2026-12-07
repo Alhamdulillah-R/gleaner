@@ -131,8 +131,8 @@ func (b *Brain) imageRecipe(driver string) (version string, script string, err e
 		return "", "", err
 	}
 
-	// 服务的 deploy() 常用 docker 拉镜像, 预装好省得每次开机再装
-	script = install + "\napt-get update -q\napt-get install -y -q docker.io\nsystemctl enable docker\n"
+	// 部署脚本常用 docker 和 make, 预装好省得每次开机再装
+	script = install + "\napt-get update -q\napt-get install -y -q docker.io make\nsystemctl enable docker\n"
 	sum := sha256.Sum256([]byte(script))
 	return hex.EncodeToString(sum[:])[:12], script, nil
 }

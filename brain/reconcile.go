@@ -392,7 +392,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		}
 		spec := b.workloadSpec(s.SettingsBody, w)
 
-		// 当前版本 deploy() 失败过, 再开也是失败
+		// 当前版本部署失败过, 再开也是失败
 		failure := b.deployFailures[w.Name]
 		if failure != nil && failure.Revision == spec.Revision {
 			return
@@ -795,7 +795,7 @@ func (b *Brain) pickRedeploy(s Settings, name string, group []*tracked, now time
 }
 
 /**
- * failDeploy 记下一次 deploy() 失败: 这个版本不再开机和重新部署, 调用方要持有 mu。
+ * failDeploy 记下一次部署失败: 这个版本不再开机和重新部署, 调用方要持有 mu。
  */
 func (b *Brain) failDeploy(t *tracked, revision, message string) {
 	t.redeployTo = ""

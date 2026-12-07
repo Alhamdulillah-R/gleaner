@@ -57,7 +57,7 @@
     "workloads": [
       {
         "name": "cpuhash",
-        "script": "import os\nimport signal\nimport subprocess\nimport time\n\n\ndef deploy():\n    \"\"\"\n    在本机起 cpuhash, 重新部署时先停掉上一个\n    \"\"\"\n    pid_file = os.path.join(os.environ[\"GLEANER_DIR\"], \"cpuhash.pid\")\n    if os.path.exists(pid_file):\n        with open(pid_file) as f:\n            old = int(f.read())\n        try:\n            os.kill(old, signal.SIGTERM)\n        except OSError:\n            # 上一个已经退出了\n            pass\n        time.sleep(1)\n\n    proc = subprocess.Popen([os.path.abspath(\"bin/cpuhash\")])\n    with open(pid_file, \"w\") as f:\n        f.write(str(proc.pid))\n    return True\n",
+        "script": "#!/bin/bash\n# 在本机起 cpuhash, 重新部署时先停掉上一个\nset -e\npid_file=\"$GLEANER_DIR/cpuhash.pid\"\nif [ -f \"$pid_file\" ]; then\n  kill \"$(cat \"$pid_file\")\" 2>/dev/null || true\n  sleep 1\nfi\nnohup ./bin/cpuhash > \"$GLEANER_DIR/cpuhash.log\" 2>&1 &\necho $! > \"$pid_file\"\n",
         "script_name": "",
         "env": {},
         "artifacts": [],

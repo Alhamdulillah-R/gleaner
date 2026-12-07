@@ -9,8 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,10 +21,10 @@ type Spec struct {
 	Name string `json:"name"`
 	// 脚本、环境变量、端口、健康检查和 generation 的哈希, 任何一项变了就要重新部署
 	Revision string `json:"revision"`
-	// 定义了 deploy() 的 Python 脚本
+	// 部署脚本, 第一行 #! 决定解释器, 没有就用 bash, 退出码 0 算成功
 	Script string            `json:"script"`
 	Env    map[string]string `json:"env"`
-	// deploy() 之前要下到本机的上传文件
+	// 跑脚本之前要下到本机的上传文件
 	Artifacts []Artifact `json:"artifacts"`
 	// 服务监听的端口, 0 表示由 agent 挑一个空闲端口
 	Port                  int    `json:"port"`
@@ -43,7 +43,7 @@ type Artifact struct {
 }
 
 /**
- * Machine 是交给 deploy() 的本机信息。
+ * Machine 是交给部署脚本的本机信息。
  */
 type Machine struct {
 	Port  int
@@ -51,19 +51,8 @@ type Machine struct {
 	Slots int
 }
 
-// 加载脚本并调 deploy(), 只有返回 True 才以 0 退出
-const runner = `import runpy, sys
-ns = runpy.run_path(sys.argv[1], run_name="gleaner_deploy")
-deploy = ns.get("deploy")
-if not callable(deploy):
-    sys.exit("gleaner: the script does not define deploy()")
-ok = deploy()
-if ok is not True:
-    sys.exit("gleaner: deploy() returned %r" % (ok,))
-`
-
 /**
- * Deploy 在本机跑服务脚本的 deploy(), 返回脚本输出的末尾, deploy() 返回 True 才算成功。
+ * Deploy 在本机跑服务的部署脚本, 返回脚本输出的末尾, 退出码 0 才算成功。
  */
 func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, error) {
 	err := os.MkdirAll(dir, 0o755)
@@ -71,10 +60,24 @@ func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, erro
 		return "", fmt.Errorf("workload: create %s: %w", dir, err)
 	}
 
-	script := filepath.Join(dir, "deploy.py")
-	err = os.WriteFile(script, []byte(spec.Script), 0o600)
+	script := filepath.Join(dir, "deploy")
+	err = os.WriteFile(script, []byte(spec.Script), 0o700)
 	if err != nil {
 		return "", fmt.Errorf("workload: write %s: %w", script, err)
+	}
+
+	// 自己解析 #! 而不是交给内核, Windows 上的 local driver 也能用, 解释器不是绝对路径时按 PATH 找
+	args := []string{"bash", script}
+	first, _, _ := strings.Cut(spec.Script, "\n")
+	shebang, ok := strings.CutPrefix(strings.TrimSpace(first), "#!")
+	if ok {
+		interpreter, arg, _ := strings.Cut(strings.TrimSpace(shebang), " ")
+		args = []string{interpreter}
+		arg = strings.TrimSpace(arg)
+		if arg != "" {
+			args = append(args, arg)
+		}
+		args = append(args, script)
 	}
 
 	// 输出写文件不走管道, 脚本放到后台的子进程继承了输出也不会卡住 Wait
@@ -87,13 +90,7 @@ func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, erro
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(spec.DeployTimeoutSeconds)*time.Second)
 	defer cancel()
 
-	// Windows 上的 python3 是应用商店的占位程序
-	python := "python3"
-	if runtime.GOOS == "windows" {
-		python = "python"
-	}
-
-	cmd := exec.CommandContext(ctx, python, "-u", "-c", runner, script)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Env = os.Environ()
@@ -124,10 +121,10 @@ func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, erro
 	}
 
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return output, fmt.Errorf("workload: deploy() of %s did not finish within %d seconds", spec.Name, spec.DeployTimeoutSeconds)
+		return output, fmt.Errorf("workload: deploy script of %s did not finish within %d seconds", spec.Name, spec.DeployTimeoutSeconds)
 	}
 	if runErr != nil {
-		return output, fmt.Errorf("workload: deploy() of %s failed: %w", spec.Name, runErr)
+		return output, fmt.Errorf("workload: deploy script of %s failed: %w", spec.Name, runErr)
 	}
 	return output, nil
 }

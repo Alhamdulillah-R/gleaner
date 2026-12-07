@@ -87,7 +87,7 @@
     "scripts": [
       {
         "name": "docker-image",
-        "script": "import os\nimport subprocess\n\n\ndef deploy():\n    \"\"\"\n    载入上传的镜像包并起容器, 容器名、镜像包、镜像和容器端口都从环境变量取, 多个服务共用\n    \"\"\"\n    name = os.environ[\"SERVICE\"]\n    archive = os.path.join(os.environ[\"GLEANER_ARTIFACTS\"], os.environ[\"IMAGE_FILE\"])\n    subprocess.run([\"docker\", \"load\", \"-i\", archive], check=True)\n    subprocess.run([\"docker\", \"rm\", \"-f\", name], check=False)\n\n    subprocess.run(\n        [\n            \"docker\", \"run\", \"-d\",\n            \"--name\", name,\n            \"--restart\", \"unless-stopped\",\n            \"-p\", os.environ[\"PORT\"] + \":\" + os.environ[\"CONTAINER_PORT\"],\n            \"-e\", \"MAX_SESSIONS=\" + os.environ[\"GLEANER_SLOTS\"],\n            os.environ[\"IMAGE\"],\n        ],\n        check=True\n    )\n    return True\n"
+        "script": "#!/bin/bash\n# 载入上传的镜像包并起容器, 容器名、镜像包、镜像和容器端口都从环境变量取, 多个服务共用\nset -e\ndocker load -i \"$GLEANER_ARTIFACTS/$IMAGE_FILE\"\ndocker rm -f \"$SERVICE\" 2>/dev/null || true\ndocker run -d \\\n  --name \"$SERVICE\" \\\n  --restart unless-stopped \\\n  -p \"$PORT:$CONTAINER_PORT\" \\\n  -e \"MAX_SESSIONS=$GLEANER_SLOTS\" \\\n  \"$IMAGE\"\n"
       }
     ],
     "workloads": [

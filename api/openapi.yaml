@@ -204,7 +204,7 @@ paths:
   /workloads/{name}/redeploy:
     post:
       tags: [workloads]
-      summary: Run deploy() again on every worker of a workload
+      summary: Run the deploy script again on every worker of a workload
       description: |
         Adds one to the workload's `generation` and saves the settings as a new version. Its
         revision changes, so the workers redeploy in place one at a time, even when the script,
@@ -255,7 +255,7 @@ paths:
       summary: Upload a file, replacing one with the same name
       description: |
         The body is the raw file, up to 8 GiB: a tar.gz of the service, a `docker save` image,
-        anything the workload's deploy() knows how to use. Workers download it through their
+        anything the workload's deploy script knows how to use. Workers download it through their
         gateway, which fetches it from the brain once. Replacing a file that workloads use changes
         their revision, and their workers redeploy in place one at a time.
       operationId: putArtifact
@@ -1059,7 +1059,7 @@ components:
         launching: requested from the cloud, not booted yet.
         registering: booted, not yet registered and healthy at its gateway.
         ready: taking work.
-        updating: no new work; once in-flight work is done it runs the workload's deploy() again with the current revision, then takes work again.
+        updating: no new work; once in-flight work is done it runs the workload's deploy script again for the current revision, then takes work again.
         draining: no new work, finishing in-flight work.
         terminated: released.
       enum: [launching, registering, ready, updating, draining, terminated]
@@ -1097,7 +1097,7 @@ components:
             reclaimed: the cloud reclaimed it, or it was released early after draining on a reclaim notice.
             scaled_down: no longer needed by the plan.
             rollout: replaced by an instance on the current image.
-            deploy_failed: deploy() failed or returned something other than True, or the worker did not take work again after a redeploy.
+            deploy_failed: the deploy script exited non-zero or timed out, or the worker did not take work again after a redeploy.
             drained: drained by its gateway without a request from the brain.
             manual: released or drained from the API.
             gateway_gone: its managed gateway expired or was released by hand; it cannot reach a new one.
@@ -1146,7 +1146,7 @@ components:
           type: integer
           description: Of those, the ones running `revision`. Show "3/4 updated" during a rollout.
         deploy_failure:
-          description: Set when deploy() of the current revision failed. No worker is launched or redeployed with this revision until the workload settings change.
+          description: Set when the deploy script of the current revision failed. No worker is launched or redeployed with this revision until the workload settings change.
           oneOf:
             - $ref: "#/components/schemas/DeployFailure"
             - type: "null"
@@ -1621,16 +1621,17 @@ components:
         script:
           type: string
           description: |
-            Python 3 script, standard library only, run as root on every worker at boot and on
-            every redeploy. It must define `deploy()`, which starts the service (or replaces the
-            one a previous deploy started) so that it listens on PORT, and returns True. Anything
-            else, an exception, or running past deploy_timeout_seconds counts as a failure.
-            Empty when `script_name` is set.
+            Deploy script, run as root on every worker at boot and on every redeploy. It starts
+            the service (or replaces the one a previous deploy started) so that it listens on
+            PORT, and exits 0. A non-zero exit or running past deploy_timeout_seconds counts as
+            a failure. The first line picks the interpreter, such as `#!/bin/bash`,
+            `#!/usr/bin/make -f` or `#!/usr/bin/env python3`; without one it runs with bash.
+            Empty when `script_name` is set. The console edits it as plain text.
 
             Environment: everything in `env`, plus PORT, GLEANER_CORES, GLEANER_SLOTS,
             GLEANER_WORKLOAD, GLEANER_REVISION, GLEANER_DIR (a directory the script may keep
-            state in) and GLEANER_ARTIFACTS (where `artifacts` are downloaded to). Docker is
-            installed on cloud images.
+            state in) and GLEANER_ARTIFACTS (where `artifacts` are downloaded to). Docker,
+            make and python3 are installed on cloud images.
         script_name:
           type: string
           description: Name of a shared script in `scripts`, used instead of `script`. Empty when `script` is set.
@@ -1640,13 +1641,13 @@ components:
           additionalProperties: { type: string }
         artifacts:
           type: array
-          description: Names of uploaded files (`/artifacts`) the worker downloads, checks and puts in GLEANER_ARTIFACTS before calling deploy().
+          description: Names of uploaded files (`/artifacts`) the worker downloads, checks and puts in GLEANER_ARTIFACTS before running the script.
           items: { type: string }
         deploy_timeout_seconds:
           type: integer
           minimum: 10
           maximum: 3600
-          description: Limit for downloading the artifacts, and separately for deploy(). The console defaults to 600.
+          description: Limit for downloading the artifacts, and separately for running the script. The console defaults to 600.
         generation:
           type: integer
           minimum: 0

@@ -1,24 +1,35 @@
 # Workloads
 
-A workload is what Gleaner keeps running on the workers: a Python script with a
-`deploy()` function, its environment, and the files it needs.
+A workload is what Gleaner keeps running on the workers: a deploy script, its
+environment, and the files it needs.
 
 ## The script
 
-Every worker runs the script as root with `python3` (standard library only), at boot and
-on every redeploy. The script must define `deploy()`:
+Every worker runs the script as root, at boot and on every redeploy. It should:
 
 - start the service so that it listens on `PORT`, or replace the one an earlier deploy
   started (the old one is still running when a redeploy starts);
-- return `True`.
+- exit 0.
 
-Returning anything else, raising, or running longer than `deploy_timeout_seconds` is a
-failure. What the script prints, up to the last 4 KiB, shows up in the `deploy.failed`
-event and in the workload's `deploy_failure`.
+A non-zero exit, or running longer than `deploy_timeout_seconds`, is a failure. What the
+script prints, up to the last 4 KiB, shows up in the `deploy.failed` event and in the
+workload's `deploy_failure`.
 
-`deploy()` should return once the service is started, not wait for it to exit: use
-`docker run -d`, a systemd unit, or a detached process. The gateway health-checks
-`health_check.path` on `PORT` and only sends work once it answers 200.
+The first line picks the interpreter, the same way a shebang does:
+
+| First line | Runs with |
+| --- | --- |
+| none | `bash` |
+| `#!/bin/bash` | bash |
+| `#!/usr/bin/make -f` | make, so the script is a Makefile and its first target runs |
+| `#!/usr/bin/env python3` | Python 3 |
+
+Anything else installed on the worker works too. Images the brain builds on Alibaba
+Cloud have docker, make and python3.
+
+The script should exit once the service is started, not wait for it: use `docker run -d`,
+a systemd unit, or `nohup ... &`. The gateway health-checks `health_check.path` on `PORT`
+and only sends work once it answers 200.
 
 Environment:
 
@@ -33,8 +44,6 @@ Environment:
 | `GLEANER_DIR` | a directory the script may keep state in, such as a pid file |
 | `GLEANER_ARTIFACTS` | where the workload's `artifacts` are |
 
-Images the brain builds on Alibaba Cloud have docker installed.
-
 ## Two ways to configure
 
 **One script per workload.** Put the script in the workload's `script`. Good for a
@@ -44,28 +53,17 @@ service that needs special handling.
 workload's `script_name` to its name and `script` to `""`. Workloads that share it tell
 themselves apart by `env`. Editing the shared script redeploys every workload that uses it.
 
-```python
-import os
-import subprocess
-
-
-def deploy():
-    name = os.environ["SERVICE"]
-    archive = os.path.join(os.environ["GLEANER_ARTIFACTS"], os.environ["IMAGE_FILE"])
-    subprocess.run(["docker", "load", "-i", archive], check=True)
-    subprocess.run(["docker", "rm", "-f", name], check=False)
-    subprocess.run(
-        [
-            "docker", "run", "-d",
-            "--name", name,
-            "--restart", "unless-stopped",
-            "-p", os.environ["PORT"] + ":" + os.environ["CONTAINER_PORT"],
-            "-e", "MAX_SESSIONS=" + os.environ["GLEANER_SLOTS"],
-            os.environ["IMAGE"],
-        ],
-        check=True
-    )
-    return True
+```bash
+#!/bin/bash
+set -e
+docker load -i "$GLEANER_ARTIFACTS/$IMAGE_FILE"
+docker rm -f "$SERVICE" 2>/dev/null || true
+docker run -d \
+  --name "$SERVICE" \
+  --restart unless-stopped \
+  -p "$PORT:$CONTAINER_PORT" \
+  -e "MAX_SESSIONS=$GLEANER_SLOTS" \
+  "$IMAGE"
 ```
 
 with, for one workload, `"env": {"SERVICE": "turnstile", "IMAGE_FILE": "turnstile.tar.gz",
@@ -88,7 +86,7 @@ Either way works; the script decides.
     https://brain.example:17600/api/v1/artifacts/myservice.tar.gz
   ```
 
-  Then list `myservice.tar.gz` in the workload's `artifacts`. Before calling `deploy()`,
+  Then list `myservice.tar.gz` in the workload's `artifacts`. Before running the script,
   the worker downloads it from its gateway, checks its SHA-256 and puts it in
   `GLEANER_ARTIFACTS`. The gateway fetches each file from the brain once and keeps it, so
   a region far from the brain downloads it across the internet only once. Files are kept
@@ -103,7 +101,7 @@ replica on one instance type in one region) at a time:
 
 1. the gateway stops giving the worker new work and waits for its in-flight requests and
    sticky sessions to finish (instance state `updating`);
-2. the worker downloads changed artifacts and runs `deploy()` with the new revision;
+2. the worker downloads changed artifacts and runs the script for the new revision;
 3. once the service answers its health check, the worker takes work again
    (`instance.redeployed`), and the next one starts.
 
@@ -117,7 +115,7 @@ So any of these rolls the workers:
 `GET /api/v1/workloads` shows `revision`, `instances` and `up_to_date_instances` for
 progress; each instance has the `revision` it runs.
 
-## When deploy() fails
+## When the script fails
 
 The rollout stops at the first failure:
 

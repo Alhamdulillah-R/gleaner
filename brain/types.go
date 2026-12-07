@@ -143,7 +143,7 @@ type Artifact struct {
 }
 
 /**
- * DeployFailure 是一次 deploy() 失败, 同一版本不再开机和重新部署, 直到服务设置变了。
+ * DeployFailure 是一次部署失败, 同一版本不再开机和重新部署, 直到服务设置变了。
  */
 type DeployFailure struct {
 	Revision   string    `json:"revision"`
@@ -334,22 +334,22 @@ type MachinePolicy struct {
 
 type SharedScript struct {
 	Name string `json:"name"`
-	// 定义了 deploy() 的 Python 脚本
+	// 部署脚本, 第一行 #! 决定解释器, 没有就用 bash
 	Script string `json:"script"`
 }
 
 type WorkloadSettings struct {
 	Name string `json:"name"`
-	// 定义了 deploy() 的 Python 脚本, worker 开机和重新部署时以 root 跑, 和 script_name 二选一
+	// 部署脚本, worker 开机和重新部署时以 root 跑, 退出码 0 算成功, 和 script_name 二选一
 	Script string `json:"script"`
 	// 引用 scripts 里的共用脚本
 	ScriptName string `json:"script_name"`
 	// 交给脚本的环境变量
 	Env map[string]string `json:"env"`
-	// 用到的上传文件名, deploy() 之前下到 $GLEANER_ARTIFACTS 下
+	// 用到的上传文件名, 跑脚本之前下到 $GLEANER_ARTIFACTS 下
 	Artifacts            []string `json:"artifacts"`
 	DeployTimeoutSeconds int      `json:"deploy_timeout_seconds"`
-	// 每点一次重新部署加一, 脚本和环境变量都没变时也会重新跑一遍 deploy()
+	// 每点一次重新部署加一, 脚本和环境变量都没变时也会重新跑一遍部署脚本
 	Generation int `json:"generation"`
 	// 服务监听的端口, 0 表示由 agent 挑一个空闲端口
 	Port        int         `json:"port"`

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -44,10 +43,15 @@ func (b *Brain) loadArtifacts(ctx context.Context) error {
 
 func (b *Brain) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
-	items := slices.SortedFunc(maps.Values(b.artifacts), func(x, y Artifact) int {
+	items := []Artifact{}
+	for _, a := range b.artifacts {
+		items = append(items, a)
+	}
+	b.mu.Unlock()
+
+	slices.SortFunc(items, func(x, y Artifact) int {
 		return strings.Compare(x.Name, y.Name)
 	})
-	b.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

@@ -28,7 +28,7 @@ type deployResult struct {
 }
 
 /**
- * Run 在 spot 实例上跑服务的 deploy()、向 gateway 注册, gateway 要求时原地重新部署, 收到回收通知时上报。
+ * Run 在 spot 实例上跑服务的部署脚本、向 gateway 注册, gateway 要求时原地重新部署, 收到回收通知时上报。
  */
 func Run(ctx context.Context, driver string) error {
 	md, err := cloud.OpenMetadata(driver)

@@ -156,7 +156,7 @@ The brain then, in the background:
 
 1. creates a VPC, a vswitch in every zone and a security group, all tagged `gleaner-network`;
 2. builds an image on a temporary spot instance: it installs gleaner as the `gleaner-node`
-   service, and docker;
+   service, docker and make;
 3. buys a subscription gateway from that image, paid for `period_months` and then renewed
    monthly. The gateway exchanges a one-time token for its own secret and starts
    heartbeating;
@@ -384,26 +384,19 @@ never scales a running service to zero because the full target is out of reach.
 
 ### Workload
 
-A workload is a Python script with a `deploy()` function, plus environment variables.
-Every worker runs it as root at boot and whenever the workload changes. `deploy()`
-starts the service so that it listens on `PORT`, or replaces the one a previous deploy
-started, and returns `True`. The gateway then health-checks the service over HTTP and
-sends it work.
+A workload is a deploy script plus environment variables. Every worker runs the script
+as root at boot and whenever the workload changes. It starts the service so that it
+listens on `PORT`, or replaces the one a previous deploy started, and exits 0. Its first
+line picks the interpreter: `#!/bin/bash` (the default), `#!/usr/bin/make -f`,
+`#!/usr/bin/env python3`, or anything else installed on the worker. The gateway then
+health-checks the service over HTTP and sends it work.
 
-```python
-import os
-import subprocess
-
-
-def deploy():
-    archive = os.path.join(os.environ["GLEANER_ARTIFACTS"], "solver.tar.gz")
-    subprocess.run(["docker", "load", "-i", archive], check=True)
-    subprocess.run(["docker", "rm", "-f", "solver"], check=False)
-    subprocess.run(
-        ["docker", "run", "-d", "--name", "solver", "-p", os.environ["PORT"] + ":8080", "solver:latest"],
-        check=True
-    )
-    return True
+```bash
+#!/bin/bash
+set -e
+docker load -i "$GLEANER_ARTIFACTS/solver.tar.gz"
+docker rm -f solver 2>/dev/null || true
+docker run -d --name solver -p "$PORT:8080" solver:latest
 ```
 
 Pull from a registry, or upload the image or a tar.gz to the brain (`PUT
@@ -414,8 +407,8 @@ Several workloads can share one script from `scripts` and differ only in their e
 
 Changing the script, the env or an uploaded file, or pressing redeploy, updates the
 workers in place, one per group at a time: the gateway stops giving the worker new work,
-waits for in-flight requests, the worker runs `deploy()` with the new revision, and takes
-work again once healthy. If `deploy()` fails, the rollout stops there: the other workers
+waits for in-flight requests, the worker runs the script for the new revision, and takes
+work again once healthy. If the script fails, the rollout stops there: the other workers
 keep serving the old revision and no worker is launched with the failing one until the
 workload changes again.
 

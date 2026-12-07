@@ -367,7 +367,7 @@ func (b *Brain) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 }
 
 /**
- * handleRedeploy 把服务的 generation 加一, 所有 worker 一台一台重新跑 deploy()。
+ * handleRedeploy 把服务的 generation 加一, 所有 worker 一台一台重新跑部署脚本。
  */
 func (b *Brain) handleRedeploy(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -780,6 +780,7 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &next, true) {
 		return
 	}
+	fillEmpty(&next.SettingsBody)
 
 	err := validateSettings(next.SettingsBody, b.driverNames(), b.managedDrivers())
 	if err != nil {
