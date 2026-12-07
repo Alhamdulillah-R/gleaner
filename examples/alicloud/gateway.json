@@ -1,0 +1,10 @@
+{
+  "id": "hangzhou-gw",
+  "driver": "alicloud",
+  "region": "cn-hangzhou",
+  "brain": "http://10.10.1.248:17600",
+  "secret": "<same as gateway_secret in brain.json>",
+  "private_listen": "10.10.1.248:17610",
+  "private_addr": "10.10.1.248:17610",
+  "public_addr": "10.10.1.248:17620"
+}

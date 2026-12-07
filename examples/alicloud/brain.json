@@ -1,0 +1,87 @@
+{
+  "name": "gleaner",
+  "listen": "10.10.1.248:17600",
+  "admin_token": "<at least 16 random characters>",
+  "gateway_secret": "<at least 16 random characters, same as the gateway>",
+  "cors_origins": [],
+  "database": "/var/lib/gleaner/brain.db",
+  "drivers": {
+    "alicloud": {
+      "access_key_id": "<RAM user AccessKey ID>",
+      "access_key_secret": "<RAM user AccessKey secret>",
+      "spot_duration_hours": 0,
+      "system_disk": {
+        "category": "cloud_essd_entry",
+        "size_gib": 20
+      },
+      "regions": {
+        "cn-hangzhou": {
+          "security_group_id": "sg-xxxxxxxxxxxxxxxxxxxx",
+          "vswitches": {
+            "cn-hangzhou-j": "vsw-xxxxxxxxxxxxxxxxxxxxx",
+            "cn-hangzhou-k": "vsw-xxxxxxxxxxxxxxxxxxxxx"
+          },
+          "instance_types": [
+            "ecs.e-c1m1.large",
+            "ecs.u1-c1m1.2xlarge",
+            "ecs.u1-c1m2.2xlarge",
+            "ecs.c7.2xlarge"
+          ],
+          "internet_max_bandwidth_out": 0
+        }
+      }
+    }
+  },
+  "settings": {
+    "regions": [
+      {
+        "driver": "alicloud",
+        "region": "cn-hangzhou",
+        "enabled": true,
+        "preference_weight": 1,
+        "max_instances": 2,
+        "instance_types": [],
+        "max_spot_price": null
+      }
+    ],
+    "budget": {
+      "currency": "CNY",
+      "max_per_hour": 1,
+      "max_per_day": 10,
+      "register_timeout_minutes": 5
+    },
+    "placement": {
+      "optimizer": "cost",
+      "stability_weight": 1,
+      "benchmark_minutes": 10
+    },
+    "workloads": [
+      {
+        "name": "cpuhash",
+        "kind": "process",
+        "command": ["/usr/local/bin/cpuhash"],
+        "version": "1",
+        "port": 0,
+        "health_check": {
+          "path": "/healthz",
+          "interval_seconds": 2
+        },
+        "concurrency_per_core": 1,
+        "target_concurrency": 2,
+        "sla_p95_ms": 2000,
+        "replica_b_peak_share": 0
+      }
+    ],
+    "images": [
+      {
+        "driver": "alicloud",
+        "region": "cn-hangzhou",
+        "image_id": "m-xxxxxxxxxxxxxxxxxxxx",
+        "version": "1"
+      }
+    ],
+    "gateway": {
+      "relay_cache_allowlist": []
+    }
+  }
+}
