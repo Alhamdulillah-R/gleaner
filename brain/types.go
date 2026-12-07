@@ -222,6 +222,7 @@ type SettingsBody struct {
 	Regions   []RegionSettings   `json:"regions"`
 	Budget    BudgetSettings     `json:"budget"`
 	Placement PlacementSettings  `json:"placement"`
+	Machines  MachinePolicy      `json:"machines"`
 	Workloads []WorkloadSettings `json:"workloads"`
 	Images    []ImageSettings    `json:"images"`
 	Gateway   GatewaySettings    `json:"gateway"`
@@ -233,7 +234,6 @@ type RegionSettings struct {
 	Enabled          bool          `json:"enabled"`
 	PreferenceWeight float64       `json:"preference_weight"`
 	MaxInstances     int           `json:"max_instances"`
-	InstanceTypes    []string      `json:"instance_types"`
 	MaxSpotPrice     *float64      `json:"max_spot_price"`
 	Gateway          RegionGateway `json:"gateway"`
 }
@@ -258,6 +258,25 @@ type PlacementSettings struct {
 	Optimizer        string  `json:"optimizer"`
 	StabilityWeight  float64 `json:"stability_weight"`
 	BenchmarkMinutes int     `json:"benchmark_minutes"`
+}
+
+/**
+ * MachinePolicy 是 brain 开 worker 时选机型的规则, 比价页没给筛选条件时也用它。
+ */
+type MachinePolicy struct {
+	// entry / enterprise / credit_entry, 空表示不限
+	FamilyLevels []string `json:"family_levels"`
+	// amd64 / arm64, 空表示不限
+	Arch   string `json:"arch"`
+	MinCPU int    `json:"min_cpu"`
+	// 0 表示不限
+	MaxCPU int `json:"max_cpu"`
+	// 可用区里这个机型近期中断率的上限 0~1, null 表示不限; 设了时没有中断率的不开
+	MaxInterruptionRate *float64 `json:"max_interruption_rate"`
+	// allow: 只开 list 里的; deny: 不开 list 里的
+	ListMode string `json:"list_mode"`
+	// 机型 (ecs.u1-c1m1.2xlarge) 或规格族 (ecs.u1)
+	List []string `json:"list"`
 }
 
 type WorkloadSettings struct {
@@ -380,7 +399,18 @@ type Offering struct {
 	Currency     string  `json:"currency"`
 	// 近期 spot 中断率 0~1, 云厂商不提供时为 null
 	InterruptionRate *float64 `json:"interruption_rate"`
+	// brain 会不会开它, 不会时 not_launchable_reason 说明原因
+	Launchable          bool   `json:"launchable"`
+	NotLaunchableReason string `json:"not_launchable_reason"`
 	MachineClass
+}
+
+type OfferingList struct {
+	Items []Offering `json:"items"`
+	// 机型目录还没查过或正在刷新
+	Refreshing bool `json:"refreshing"`
+	// 还在排队查价的机型数, 查完的会出现在 items 里
+	PendingPrices int `json:"pending_prices"`
 }
 
 /**
@@ -417,16 +447,20 @@ type GatewayPrice struct {
  * OfferingPrice 是一个地域里某个机型最便宜的可用区报价。
  */
 type OfferingPrice struct {
-	InstanceType     string   `json:"instance_type"`
-	Zone             string   `json:"zone"`
-	CPU              int      `json:"cpu"`
-	MemoryGiB        float64  `json:"memory_gib"`
-	Arch             string   `json:"arch"`
-	PricePerHour     float64  `json:"price_per_hour"`
-	PricePerVCPUHour float64  `json:"price_per_vcpu_hour"`
-	PricePerGiBHour  float64  `json:"price_per_gib_hour"`
-	Currency         string   `json:"currency"`
-	InterruptionRate *float64 `json:"interruption_rate"`
+	InstanceType     string  `json:"instance_type"`
+	Zone             string  `json:"zone"`
+	CPU              int     `json:"cpu"`
+	MemoryGiB        float64 `json:"memory_gib"`
+	Arch             string  `json:"arch"`
+	PricePerHour     float64 `json:"price_per_hour"`
+	PricePerVCPUHour float64 `json:"price_per_vcpu_hour"`
+	// 扣掉一个系统核后每个核每小时的价格
+	PricePerUsableVCPUHour float64  `json:"price_per_usable_vcpu_hour"`
+	PricePerGiBHour        float64  `json:"price_per_gib_hour"`
+	Currency               string   `json:"currency"`
+	InterruptionRate       *float64 `json:"interruption_rate"`
+	Launchable             bool     `json:"launchable"`
+	NotLaunchableReason    string   `json:"not_launchable_reason"`
 	MachineClass
 }
 
@@ -437,7 +471,7 @@ type RegionPrice struct {
 	Region string `json:"region"`
 	// 已经在设置里启用
 	Enabled bool `json:"enabled"`
-	// 每 vCPU 小时最便宜的那条
+	// 每可用核小时最便宜的那条
 	Cheapest  *OfferingPrice  `json:"cheapest"`
 	Offerings []OfferingPrice `json:"offerings"`
 	// 查这个地域的报价失败时的原因
@@ -448,8 +482,11 @@ type RegionPrice struct {
 
 type PriceComparison struct {
 	Driver string `json:"driver"`
-	// 报价数据的时间, 还没查过时为 null
-	AsOf       *time.Time    `json:"as_of"`
-	Refreshing bool          `json:"refreshing"`
-	Regions    []RegionPrice `json:"regions"`
+	// 用到的目录和价格里最旧的时间, 还没查过时为 null
+	AsOf *time.Time `json:"as_of"`
+	// 有地域的机型目录还没查过或正在刷新, 或者还有机型在排队查价
+	Refreshing bool `json:"refreshing"`
+	// 还在排队查价的 (地域, 机型) 数
+	PendingPrices int           `json:"pending_prices"`
+	Regions       []RegionPrice `json:"regions"`
 }

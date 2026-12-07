@@ -28,27 +28,25 @@ type Brain struct {
 	subsMu sync.Mutex
 	subs   map[chan Event]struct{}
 
-	mu          sync.Mutex
-	settings    Settings
-	control     ControlState
-	instances   map[string]*tracked
-	gateways    map[string]*gatewayState
-	offerings   map[string][]cloud.Offering
-	offeringsAt map[string]time.Time
-	plan        optimizer.Plan
-	planAt      time.Time
-	recoveries  []*pendingRecovery
-	rollout     bool
-	alerts      map[string]Alert
+	mu         sync.Mutex
+	settings   Settings
+	control    ControlState
+	instances  map[string]*tracked
+	gateways   map[string]*gatewayState
+	plan       optimizer.Plan
+	planAt     time.Time
+	recoveries []*pendingRecovery
+	rollout    bool
+	alerts     map[string]Alert
 	// brain 开出来的 gateway, 按 gateway ID
 	managed    map[string]*managedGateway
 	regionJobs map[string]*regionJob
 	// 做镜像时发给临时机的 gleaner, 按平台
 	binaries map[string]binaryFile
-	// 按 "地域/机型"
+	// 按 "地域/可用区/机型"
 	launchBackoff map[string]*launchBackoff
-	// 比价数据, 按 driver
-	prices map[string]*priceSnapshot
+	// 机型目录和 spot 价, 按 driver
+	markets map[string]*market
 	// gateway 报价, 按询价参数
 	quotes map[string]cachedQuote
 }
@@ -91,20 +89,18 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 	}
 
 	b := &Brain{
-		cfg:         cfg,
-		store:       st,
-		providers:   map[string]cloud.Provider{},
-		subs:        map[chan Event]struct{}{},
-		instances:   map[string]*tracked{},
-		gateways:    map[string]*gatewayState{},
-		offerings:   map[string][]cloud.Offering{},
-		offeringsAt: map[string]time.Time{},
-		alerts:      map[string]Alert{},
-		managed:     map[string]*managedGateway{},
-		regionJobs:  map[string]*regionJob{},
+		cfg:        cfg,
+		store:      st,
+		providers:  map[string]cloud.Provider{},
+		subs:       map[chan Event]struct{}{},
+		instances:  map[string]*tracked{},
+		gateways:   map[string]*gatewayState{},
+		alerts:     map[string]Alert{},
+		managed:    map[string]*managedGateway{},
+		regionJobs: map[string]*regionJob{},
 
 		launchBackoff: map[string]*launchBackoff{},
-		prices:        map[string]*priceSnapshot{},
+		markets:       map[string]*market{},
 		quotes:        map[string]cachedQuote{},
 	}
 
@@ -128,6 +124,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		}
 		b.providers[name] = p
 	}
+	b.startMarkets()
 
 	settings, found, err := st.latestSettings(ctx)
 	if err != nil {

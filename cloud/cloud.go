@@ -10,7 +10,7 @@ import (
 )
 
 /**
- * Offering 是某个地域里一种可开的 spot 机型和它的当前报价。
+ * Offering 是某个可用区里一种在售的 spot 机型, 来自 Catalog 时还没有价格。
  */
 type Offering struct {
 	Region       string
@@ -23,6 +23,8 @@ type Offering struct {
 	// 每小时 spot 价, 币种见 Currency
 	PricePerHour float64
 	Currency     string
+	// 可用区里已经有、或者 driver 能建好开机用的网络
+	Launchable bool
 	// 云厂商给的近期 spot 中断率 (0~1), 不提供时为 nil
 	InterruptionRate *float64
 	// 规格族, 比如 ecs.u1
@@ -31,6 +33,15 @@ type Offering struct {
 	FamilyLevel string
 	// 突发型实例的基准 CPU 百分比, 其他机型为 nil
 	BaselineCPUPercent *int
+}
+
+/**
+ * SpotPrice 是一种机型在一个可用区的当前 spot 价。
+ */
+type SpotPrice struct {
+	Zone         string
+	PricePerHour float64
+	Currency     string
 }
 
 /**
@@ -90,7 +101,10 @@ type ReclaimNotice struct {
  */
 type Provider interface {
 	Regions(ctx context.Context) ([]string, error)
-	Offerings(ctx context.Context, region string) ([]Offering, error)
+	// 地域里所有可用区在售的 spot 机型, 不带价格
+	Catalog(ctx context.Context, region string) ([]Offering, error)
+	// 一种机型在地域里各可用区的 spot 价, 已知开不了的可用区不返回
+	SpotPrices(ctx context.Context, region, instanceType string) ([]SpotPrice, error)
 	Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
 	Terminate(ctx context.Context, ids []string) error
 	// 只返回这些地域里还活着的实例, 每个 tag 都要匹配

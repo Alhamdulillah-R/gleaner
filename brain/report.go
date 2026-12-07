@@ -36,7 +36,7 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 		}
 
 		best := map[string]cloud.Offering{}
-		for _, off := range b.offerings[optimizer.RegionKey(r.Driver, r.Region)] {
+		for _, off := range b.launchOfferings(s, r.Driver, r.Region) {
 			prev, ok := best[off.InstanceType]
 			if !ok || off.PricePerHour < prev.PricePerHour {
 				best[off.InstanceType] = off
@@ -61,14 +61,8 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 			c.ReclaimsPerDay = rate
 			c.reclaimsKnown = known
 
-			if len(r.InstanceTypes) > 0 && !slices.Contains(r.InstanceTypes, instanceType) {
-				c.excluded = "not in the allowed instance types"
-			}
 			if r.MaxSpotPrice != nil && off.PricePerHour > *r.MaxSpotPrice {
 				c.excluded = fmt.Sprintf("spot price %.4f is above the cap of %.4f", off.PricePerHour, *r.MaxSpotPrice)
-			}
-			if off.CPU < 2 {
-				c.excluded = "needs at least 2 vCPUs, one is reserved for the system"
 			}
 			list = append(list, c)
 		}

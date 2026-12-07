@@ -129,9 +129,9 @@ func (p *Provider) Regions(ctx context.Context) ([]string, error) {
 }
 
 /**
- * Offerings 只有一个地域 local、一种机型 process。
+ * Catalog 只有一个可用区 local、一种机型 process, 规格是本机的。
  */
-func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offering, error) {
+func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
 	if region != "local" {
 		return nil, fmt.Errorf("local: unknown region %q, only \"local\" exists", region)
 	}
@@ -148,10 +148,25 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 		CPU:          runtime.NumCPU(),
 		MemoryGiB:    math.Round(memory*10) / 10,
 		Arch:         runtime.GOARCH,
+		Launchable:   true,
+	}
+	return []cloud.Offering{offering}, nil
+}
+
+/**
+ * SpotPrices 返回配置里写的价格。
+ */
+func (p *Provider) SpotPrices(ctx context.Context, region, instanceType string) ([]cloud.SpotPrice, error) {
+	if region != "local" || instanceType != "process" {
+		return nil, fmt.Errorf("local: unknown instance type %s in %s, only process in local exists", instanceType, region)
+	}
+
+	price := cloud.SpotPrice{
+		Zone:         "local",
 		PricePerHour: p.cfg.PricePerHour,
 		Currency:     "CNY",
 	}
-	return []cloud.Offering{offering}, nil
+	return []cloud.SpotPrice{price}, nil
 }
 
 /**

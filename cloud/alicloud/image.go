@@ -45,12 +45,12 @@ func (p *Provider) BuildImage(ctx context.Context, spec cloud.ImageBuildSpec, pr
 	// 临时机用一小时保护期的 spot, 做镜像期间不会被回收
 	zone := ""
 	category := ""
+	stocked, err := p.stockedTypes(ctx, client, spec.Region, 1)
+	if err != nil {
+		return "", err
+	}
 	for _, z := range slices.Sorted(maps.Keys(net.vswitches)) {
-		stocked, err := p.stockedTypes(ctx, client, spec.Region, z, 1)
-		if err != nil {
-			return "", err
-		}
-		if !stocked[p.cfg.BuilderInstanceType] {
+		if !stocked[z][p.cfg.BuilderInstanceType] {
 			continue
 		}
 

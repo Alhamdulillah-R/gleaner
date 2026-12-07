@@ -39,6 +39,7 @@ The console is never on the request data path. If it is down, nothing else is af
 | Events | Timeline, filterable by type, region, instance. Reclaim recoveries show notice → drained → replacement ready, with total seconds and failed requests | `GET /events`, `/events/stream` |
 | Cost | Spend by day, region, instance type or workload over a chosen range, with month-end projection | `GET /cost`, `GET /metrics?name=spend_per_hour` |
 | Settings | Forms for regions, budget, placement, workloads, images, gateway relay cache. History of changes. Client token management | `GET/PUT /settings`, `GET /settings/history`, `GET /drivers`, `GET /drivers/{driver}/regions/{region}/offerings`, `/tokens` |
+| Prices | Every region's spot offerings that pass the filters, cheapest per usable vCPU first, with gateway prices. Rows the brain would not launch show why; buttons add a type or family to the `machines` allow or deny list | `GET /drivers/{driver}/price-comparison`, `PUT /settings` |
 
 A pause banner is shown on every page while `paused` is true, with a resume button.
 Emergency actions (`pause`, `drain-all`, `terminate-all`) sit in one place, behind a

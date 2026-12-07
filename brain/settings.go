@@ -10,12 +10,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/optimizer"
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
 // managed gateway 可选的购买月数
 var periodMonthValues = []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36}
+
+var familyLevels = []string{"entry", "enterprise", "credit_entry"}
 
 /**
  * validateSettings 检查一份设置, 返回所有问题而不是第一个。
@@ -93,6 +96,39 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 		bad("placement.benchmark_minutes must be at least 1")
 	}
 
+	m := s.Machines
+	for _, level := range m.FamilyLevels {
+		if !slices.Contains(familyLevels, level) {
+			bad("machines.family_levels: %q is not one of %v", level, familyLevels)
+		}
+	}
+	if m.Arch != "" && m.Arch != "amd64" && m.Arch != "arm64" {
+		bad("machines.arch must be amd64, arm64 or empty")
+	}
+	if m.MinCPU < 0 {
+		bad("machines.min_cpu must not be negative")
+	}
+	if m.MaxCPU != 0 && m.MaxCPU < max(m.MinCPU, 2) {
+		bad("machines.max_cpu must be 0 or at least min_cpu and 2")
+	}
+	if m.MaxInterruptionRate != nil && (*m.MaxInterruptionRate < 0 || *m.MaxInterruptionRate > 1) {
+		bad("machines.max_interruption_rate must be between 0 and 1 or null")
+	}
+	switch m.ListMode {
+	case "allow":
+		if len(m.List) == 0 {
+			bad("machines.list must not be empty in allow mode")
+		}
+	case "deny":
+	default:
+		bad("machines.list_mode must be allow or deny")
+	}
+	for i, entry := range m.List {
+		if strings.TrimSpace(entry) == "" || slices.Contains(m.List[:i], entry) {
+			bad("machines.list[%d] %q is empty or listed twice", i, entry)
+		}
+	}
+
 	namePattern := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	names := map[string]bool{}
 	for i, w := range s.Workloads {
@@ -157,6 +193,50 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 	}
 
 	return errors.Join(errs...)
+}
+
+/**
+ * rejects 说明选机规则为什么不开这个报价, 规则允许时返回空串。
+ */
+func (m MachinePolicy) rejects(off cloud.Offering) string {
+	listed := slices.Contains(m.List, off.InstanceType) || slices.Contains(m.List, off.Family)
+	switch m.ListMode {
+	case "allow":
+		if !listed {
+			return "not in the allow list"
+		}
+	case "deny":
+		if listed {
+			return "in the deny list"
+		}
+	default:
+		return "machines.list_mode is not set"
+	}
+
+	if off.CPU < 2 {
+		return "needs at least 2 vCPUs, one is reserved for the system"
+	}
+	if len(m.FamilyLevels) > 0 && !slices.Contains(m.FamilyLevels, off.FamilyLevel) {
+		return fmt.Sprintf("family level %q is not one of %v", off.FamilyLevel, m.FamilyLevels)
+	}
+	if m.Arch != "" && off.Arch != m.Arch {
+		return fmt.Sprintf("arch %s is not %s", off.Arch, m.Arch)
+	}
+	if off.CPU < m.MinCPU {
+		return fmt.Sprintf("%d vCPUs is below the minimum of %d", off.CPU, m.MinCPU)
+	}
+	if m.MaxCPU > 0 && off.CPU > m.MaxCPU {
+		return fmt.Sprintf("%d vCPUs is above the maximum of %d", off.CPU, m.MaxCPU)
+	}
+	if m.MaxInterruptionRate != nil {
+		if off.InterruptionRate == nil {
+			return "the cloud gives no interruption rate"
+		}
+		if *off.InterruptionRate > *m.MaxInterruptionRate {
+			return fmt.Sprintf("interruption rate %.4g is above the cap of %.4g", *off.InterruptionRate, *m.MaxInterruptionRate)
+		}
+	}
+	return ""
 }
 
 /**

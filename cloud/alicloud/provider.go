@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"slices"
 	"strconv"
@@ -42,8 +41,6 @@ type Config struct {
 	// spot 保护期小时数, 只能是 0 或 1
 	SpotDurationHours *int             `json:"spot_duration_hours"`
 	SystemDisk        SystemDiskConfig `json:"system_disk"`
-	// 候选机型, 地域里没单独写时用这份
-	InstanceTypes []string `json:"instance_types"`
 	// 做镜像用的公共镜像族, 例如 acs:ubuntu_24_04_x64
 	BaseImageFamily string `json:"base_image_family"`
 	// 做镜像的临时机机型
@@ -62,8 +59,7 @@ type RegionConfig struct {
 	// 手动建好的网络, 和 vswitches 一起填
 	SecurityGroupID string `json:"security_group_id"`
 	// 可用区 -> 交换机
-	VSwitches     map[string]string `json:"vswitches"`
-	InstanceTypes []string          `json:"instance_types"`
+	VSwitches map[string]string `json:"vswitches"`
 }
 
 type instanceSpec struct {
@@ -94,7 +90,7 @@ type Provider struct {
 	vpcClients map[string]*vpc.Client
 	regionIDs  []string
 	networks   map[string]network
-	// 机型规格不会变, 查过一次就记住
+	// 所有机型的规格, 第一次用到时全量查
 	specs map[string]instanceSpec
 	// 地域/可用区/机型 -> 选中的系统盘类型
 	diskCategories map[string]string
@@ -122,7 +118,6 @@ func New(raw json.RawMessage) (*Provider, error) {
 		ecsClients:     map[string]*ecs.Client{},
 		vpcClients:     map[string]*vpc.Client{},
 		networks:       map[string]network{},
-		specs:          map[string]instanceSpec{},
 		diskCategories: map[string]string{},
 		regionOf:       map[string]string{},
 	}
@@ -151,9 +146,6 @@ func validate(cfg Config) error {
 	}
 	if cfg.SystemDisk.SizeGiB < 20 {
 		errs = append(errs, errors.New("system_disk.size_gib must be at least 20"))
-	}
-	if len(cfg.InstanceTypes) == 0 {
-		errs = append(errs, errors.New("instance_types must not be empty"))
 	}
 	if cfg.BaseImageFamily == "" {
 		errs = append(errs, errors.New("base_image_family is required, for example acs:ubuntu_24_04_x64"))
@@ -252,145 +244,143 @@ func (p *Provider) Regions(ctx context.Context) ([]string, error) {
 	return regions, nil
 }
 
-func (p *Provider) instanceTypes(region string) []string {
-	rc, ok := p.cfg.Regions[region]
-	if ok && len(rc.InstanceTypes) > 0 {
-		return rc.InstanceTypes
-	}
-	return p.cfg.InstanceTypes
-}
-
 /**
- * Offerings 列出候选机型在各可用区有货的 spot 报价, 地域的网络要先建好。
+ * Catalog 列出地域里所有可用区按量 spot 有货的机型, 带规格和中断率, 不带价格。
  */
-func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offering, error) {
-	zones, err := p.launchZones(ctx, region)
-	if err != nil {
-		return nil, err
-	}
+func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
 	client, err := p.ecs(region)
 	if err != nil {
 		return nil, err
 	}
 
-	types := p.instanceTypes(region)
-	specs, err := p.instanceSpecs(ctx, client, types)
+	specs, err := p.instanceSpecs(ctx, client)
 	if err != nil {
 		return nil, err
 	}
-
-	type pair struct{ zone, instanceType string }
-	var pairs []pair
-	for _, zone := range zones {
-		stocked, err := p.stockedTypes(ctx, client, region, zone, *p.cfg.SpotDurationHours)
-		if err != nil {
-			return nil, err
-		}
-		for _, t := range types {
-			if stocked[t] {
-				pairs = append(pairs, pair{zone, t})
-			}
-		}
-	}
-
-	rates, err := p.interruptionRates(ctx, client, region, types)
+	launchZones, err := p.launchZones(ctx, region)
 	if err != nil {
 		return nil, err
 	}
-
-	offerings := make([]*cloud.Offering, len(pairs))
-	errs := make([]error, len(pairs))
-	sem := make(chan struct{}, 8)
-	wg := sync.WaitGroup{}
-
-	for i, pr := range pairs {
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			_, found, err := p.diskCategory(ctx, client, region, pr.zone, pr.instanceType, true)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			if !found {
-				log.Printf("[Warning] alicloud: %s in %s supports none of the system disk categories %v, skipped", pr.instanceType, pr.zone, p.cfg.SystemDisk.Categories)
-				return
-			}
-
-			price, currency, found, err := p.spotPrice(ctx, client, region, pr.zone, pr.instanceType)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			if !found {
-				log.Printf("[Warning] alicloud: no spot price for %s in %s, skipped", pr.instanceType, pr.zone)
-				return
-			}
-
-			spec := specs[pr.instanceType]
-			offerings[i] = &cloud.Offering{
-				Region:       region,
-				Zone:         pr.zone,
-				InstanceType: pr.instanceType,
-				CPU:          spec.cpu,
-				MemoryGiB:    spec.memoryGiB,
-				Arch:         spec.arch,
-				PricePerHour: price,
-				Currency:     currency,
-
-				Family:             spec.family,
-				FamilyLevel:        spec.level,
-				BaselineCPUPercent: spec.baselineCPUPercent,
-			}
-			rate, ok := rates[pr.zone+"/"+pr.instanceType]
-			if ok {
-				offerings[i].InterruptionRate = &rate
-			}
-		})
+	stocked, err := p.stockedTypes(ctx, client, region, *p.cfg.SpotDurationHours)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-
-	err = errors.Join(errs...)
+	rates, err := p.interruptionRates(ctx, client, region)
 	if err != nil {
 		return nil, err
 	}
 
 	var list []cloud.Offering
-	for _, off := range offerings {
-		if off != nil {
-			list = append(list, *off)
+	for _, zone := range slices.Sorted(maps.Keys(stocked)) {
+		for _, instanceType := range slices.Sorted(maps.Keys(stocked[zone])) {
+			spec, ok := specs[instanceType]
+			if !ok {
+				continue
+			}
+
+			off := cloud.Offering{
+				Region:       region,
+				Zone:         zone,
+				InstanceType: instanceType,
+				CPU:          spec.cpu,
+				MemoryGiB:    spec.memoryGiB,
+				Arch:         spec.arch,
+				Launchable:   slices.Contains(launchZones, zone),
+
+				Family:             spec.family,
+				FamilyLevel:        spec.level,
+				BaselineCPUPercent: spec.baselineCPUPercent,
+			}
+			rate, ok := rates[zone+"/"+instanceType]
+			if ok {
+				off.InterruptionRate = &rate
+			}
+			list = append(list, off)
 		}
 	}
 	return list, nil
 }
 
 /**
- * instanceSpecs 查机型的核数、内存和架构, 查过的走缓存。
+ * SpotPrices 取一种机型在地域里各可用区最近三小时最新的 spot 成交价, 系统盘已知不合适的可用区去掉。
  */
-func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client, types []string) (map[string]instanceSpec, error) {
-	p.mu.Lock()
-	var missing []string
-	for _, t := range types {
-		if _, ok := p.specs[t]; !ok {
-			missing = append(missing, t)
+func (p *Provider) SpotPrices(ctx context.Context, region, instanceType string) ([]cloud.SpotPrice, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := client.DescribeSpotPriceHistoryWithContext(ctx, &ecs.DescribeSpotPriceHistoryRequest{
+		RegionId:     dara.String(region),
+		InstanceType: dara.String(instanceType),
+		NetworkType:  dara.String("vpc"),
+		SpotDuration: dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		StartTime:    dara.String(time.Now().UTC().Add(-3 * time.Hour).Format("2006-01-02T15:04:05Z")),
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("alicloud: DescribeSpotPriceHistory %s %s: %w", region, instanceType, err)
+	}
+	if resp.Body.SpotPrices == nil {
+		return []cloud.SpotPrice{}, nil
+	}
+
+	latest := map[string]string{}
+	prices := map[string]float64{}
+	for _, sp := range resp.Body.SpotPrices.SpotPriceType {
+		zone := dara.StringValue(sp.ZoneId)
+		ts := dara.StringValue(sp.Timestamp)
+		if ts > latest[zone] {
+			latest[zone] = ts
+			prices[zone] = toFloat64(dara.Float32Value(sp.SpotPrice))
 		}
 	}
-	p.mu.Unlock()
 
-	// 一次最多查 10 个机型
-	for chunk := range slices.Chunk(missing, 10) {
-		resp, err := client.DescribeInstanceTypesWithContext(ctx, &ecs.DescribeInstanceTypesRequest{
-			InstanceTypes: dara.StringSlice(chunk),
-		}, &dara.RuntimeOptions{})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	list := []cloud.SpotPrice{}
+	for _, zone := range slices.Sorted(maps.Keys(prices)) {
+		category, checked := p.diskCategories[region+"/"+zone+"/"+instanceType]
+		if checked && category == "" {
+			continue
+		}
+		list = append(list, cloud.SpotPrice{
+			Zone:         zone,
+			PricePerHour: prices[zone],
+			Currency:     dara.StringValue(resp.Body.Currency),
+		})
+	}
+	return list, nil
+}
+
+/**
+ * instanceSpecs 返回所有机型的核数、内存、架构和级别, 第一次调用时全量查一遍, 带 GPU 的机型不收。
+ */
+func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client) (map[string]instanceSpec, error) {
+	p.mu.Lock()
+	cached := p.specs
+	p.mu.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+
+	specs := map[string]instanceSpec{}
+	token := ""
+	for {
+		req := &ecs.DescribeInstanceTypesRequest{MaxResults: dara.Int64(1600)}
+		if token != "" {
+			req.NextToken = dara.String(token)
+		}
+
+		resp, err := client.DescribeInstanceTypesWithContext(ctx, req, &dara.RuntimeOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("alicloud: DescribeInstanceTypes: %w", err)
 		}
 
 		for _, it := range resp.Body.InstanceTypes.InstanceType {
-			arch, err := goArch(dara.StringValue(it.CpuArchitecture))
-			if err != nil {
-				return nil, fmt.Errorf("alicloud: %s: %w", dara.StringValue(it.InstanceTypeId), err)
+			arch, ok := goArch(dara.StringValue(it.CpuArchitecture))
+			if !ok || dara.Int32Value(it.GPUAmount) > 0 {
+				continue
 			}
 
 			spec := instanceSpec{
@@ -409,70 +399,69 @@ func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client, types 
 				baseline := int(dara.Int32Value(it.BaselineCredit))
 				spec.baselineCPUPercent = &baseline
 			}
+			specs[dara.StringValue(it.InstanceTypeId)] = spec
+		}
 
-			p.mu.Lock()
-			p.specs[dara.StringValue(it.InstanceTypeId)] = spec
-			p.mu.Unlock()
+		token = dara.StringValue(resp.Body.NextToken)
+		if token == "" {
+			break
 		}
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	specs := map[string]instanceSpec{}
-	for _, t := range types {
-		spec, ok := p.specs[t]
-		if !ok {
-			return nil, fmt.Errorf("alicloud: unknown instance type %q", t)
-		}
-		specs[t] = spec
-	}
+	p.specs = specs
+	p.mu.Unlock()
 	return specs, nil
 }
 
-func goArch(cpuArchitecture string) (string, error) {
+func goArch(cpuArchitecture string) (string, bool) {
 	switch cpuArchitecture {
 	case "X86":
-		return "amd64", nil
+		return "amd64", true
 	case "ARM":
-		return "arm64", nil
+		return "arm64", true
 	}
-	return "", fmt.Errorf("unsupported CPU architecture %q", cpuArchitecture)
+	return "", false
 }
 
 /**
- * stockedTypes 返回某个可用区里按量 spot 有货的机型。
+ * stockedTypes 返回地域里每个可用区按量 spot 有货、还在新售的机型。
  */
-func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region, zone string, spotDuration int) (map[string]bool, error) {
+func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region string, spotDuration int) (map[string]map[string]bool, error) {
 	resp, err := client.DescribeAvailableResourceWithContext(ctx, &ecs.DescribeAvailableResourceRequest{
 		RegionId:            dara.String(region),
-		ZoneId:              dara.String(zone),
 		DestinationResource: dara.String("InstanceType"),
 		InstanceChargeType:  dara.String("PostPaid"),
 		SpotStrategy:        dara.String("SpotAsPriceGo"),
 		SpotDuration:        dara.Int32(int32(spotDuration)),
 	}, &dara.RuntimeOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("alicloud: DescribeAvailableResource %s: %w", zone, err)
+		return nil, fmt.Errorf("alicloud: DescribeAvailableResource %s: %w", region, err)
 	}
 
-	stocked := map[string]bool{}
+	stocked := map[string]map[string]bool{}
 	if resp.Body.AvailableZones == nil {
 		return stocked, nil
 	}
 
 	for _, z := range resp.Body.AvailableZones.AvailableZone {
-		if dara.StringValue(z.ZoneId) != zone || z.AvailableResources == nil {
+		if z.AvailableResources == nil {
 			continue
 		}
+		zone := dara.StringValue(z.ZoneId)
 		for _, r := range z.AvailableResources.AvailableResource {
 			if dara.StringValue(r.Type) != "InstanceType" || r.SupportedResources == nil {
 				continue
 			}
 			for _, s := range r.SupportedResources.SupportedResource {
-				if dara.StringValue(s.Status) == "Available" && dara.StringValue(s.StatusCategory) == "WithStock" {
-					stocked[dara.StringValue(s.Value)] = true
+				// ClosedWithStock 是可用区停止新售, 只给已有实例用
+				if dara.StringValue(s.Status) != "Available" || dara.StringValue(s.StatusCategory) != "WithStock" {
+					continue
 				}
+				if stocked[zone] == nil {
+					stocked[zone] = map[string]bool{}
+				}
+				stocked[zone][dara.StringValue(s.Value)] = true
 			}
 		}
 	}
@@ -538,41 +527,6 @@ func (p *Provider) diskCategory(ctx context.Context, client *ecs.Client, region,
 	p.diskCategories[key] = category
 	p.mu.Unlock()
 	return category, category != "", nil
-}
-
-/**
- * spotPrice 取最近三小时里最新的一条 spot 成交价。
- */
-func (p *Provider) spotPrice(ctx context.Context, client *ecs.Client, region, zone, instanceType string) (float64, string, bool, error) {
-	resp, err := client.DescribeSpotPriceHistoryWithContext(ctx, &ecs.DescribeSpotPriceHistoryRequest{
-		RegionId:     dara.String(region),
-		ZoneId:       dara.String(zone),
-		InstanceType: dara.String(instanceType),
-		NetworkType:  dara.String("vpc"),
-		SpotDuration: dara.Int32(int32(*p.cfg.SpotDurationHours)),
-		StartTime:    dara.String(time.Now().UTC().Add(-3 * time.Hour).Format("2006-01-02T15:04:05Z")),
-	}, &dara.RuntimeOptions{})
-	if err != nil {
-		return 0, "", false, fmt.Errorf("alicloud: DescribeSpotPriceHistory %s %s: %w", instanceType, zone, err)
-	}
-
-	if resp.Body.SpotPrices == nil {
-		return 0, "", false, nil
-	}
-
-	latest := ""
-	price := 0.0
-	for _, sp := range resp.Body.SpotPrices.SpotPriceType {
-		ts := dara.StringValue(sp.Timestamp)
-		if ts > latest {
-			latest = ts
-			price = toFloat64(dara.Float32Value(sp.SpotPrice))
-		}
-	}
-	if latest == "" {
-		return 0, "", false, nil
-	}
-	return price, dara.StringValue(resp.Body.Currency), true, nil
 }
 
 /**

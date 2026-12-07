@@ -26,7 +26,6 @@
         "enabled": true,
         "preference_weight": 1,
         "max_instances": 4,
-        "instance_types": [],
         "max_spot_price": null,
         "gateway": {
           "mode": "external"
@@ -43,6 +42,15 @@
       "optimizer": "cost",
       "stability_weight": 1,
       "benchmark_minutes": 10
+    },
+    "machines": {
+      "family_levels": [],
+      "arch": "",
+      "min_cpu": 2,
+      "max_cpu": 0,
+      "max_interruption_rate": null,
+      "list_mode": "deny",
+      "list": []
     },
     "workloads": [
       {

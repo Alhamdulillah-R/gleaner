@@ -231,6 +231,36 @@ Two weights are left to you:
 Throughput, p95 and reclaim rate are accumulated from heartbeats. A region or machine type
 that has never run the service gets a benchmark round before it receives real traffic.
 
+### Choosing machines
+
+Gleaner does not keep a fixed list of instance types. Every hour it reads what each region
+sells as spot in every zone, with specs and the cloud's interruption rate, and reads spot
+prices for the types it needs. The `machines` settings decide what the brain may launch:
+
+```json
+"machines": {
+  "family_levels": ["enterprise"],
+  "arch": "amd64",
+  "min_cpu": 2,
+  "max_cpu": 32,
+  "max_interruption_rate": 0.05,
+  "list_mode": "deny",
+  "list": []
+}
+```
+
+An offering is one instance type in one zone, and it must pass every condition. `list` holds
+instance types or families. In `allow` mode only listed ones are launched. In `deny` mode
+everything else is. The price comparison shows every type that passes the filters in the
+regions you pick, marks the ones the brain would not launch and says why, so the console can add a
+cheap new family to the list in one click.
+
+On Alibaba Cloud the spot price per vCPU is flat within a family, and one vCPU per machine
+is kept for the system, so larger machines cost less per usable core. Larger sizes are
+not always cheaper, though: their spot price can sit at the on-demand price while smaller
+sizes of the same family are discounted 80%. Prices are therefore read per type, never
+extrapolated.
+
 ## Plugins
 
 Every moving part of Gleaner is an interface: the cloud, the placement optimizer and the
@@ -246,7 +276,11 @@ brain, and a `Metadata` used by the agent running on the instance.
 ```go
 // Provider talks to a cloud from the control plane.
 type Provider interface {
-    Offerings(ctx context.Context, region string) ([]Offering, error)
+    Regions(ctx context.Context) ([]string, error)
+    // every spot instance type on sale in every zone, without prices
+    Catalog(ctx context.Context, region string) ([]Offering, error)
+    // spot price of one type in each zone
+    SpotPrices(ctx context.Context, region, instanceType string) ([]SpotPrice, error)
     Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
     Terminate(ctx context.Context, ids []string) error
     List(ctx context.Context, tags map[string]string) ([]Instance, error)

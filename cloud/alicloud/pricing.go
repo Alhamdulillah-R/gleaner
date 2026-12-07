@@ -17,10 +17,9 @@ var _ cloud.SubscriptionPricer = (*Provider)(nil)
 /**
  * interruptionRates 查地域里各可用区、各机型近期的 spot 中断率 (0~1), 键是 "可用区/机型"。
  */
-func (p *Provider) interruptionRates(ctx context.Context, client *ecs.Client, region string, types []string) (map[string]float64, error) {
+func (p *Provider) interruptionRates(ctx context.Context, client *ecs.Client, region string) (map[string]float64, error) {
 	resp, err := client.DescribeSpotAdviceWithContext(ctx, &ecs.DescribeSpotAdviceRequest{
-		RegionId:      dara.String(region),
-		InstanceTypes: dara.StringSlice(types),
+		RegionId: dara.String(region),
 	}, &dara.RuntimeOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("alicloud: DescribeSpotAdvice %s: %w", region, err)

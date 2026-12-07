@@ -29,7 +29,7 @@ type launchAction struct {
 }
 
 /**
- * launchBackoff 是一个 (地域, 机型) 连续开机失败的次数和下次能试的时间。
+ * launchBackoff 是一个 (地域, 可用区, 机型) 连续开机失败的次数和下次能试的时间。
  */
 type launchBackoff struct {
 	failures int
@@ -54,7 +54,6 @@ type groupKey struct {
  * reconcile 跑一轮对账: 刷新报价和实例, 算方案, 开关实例。
  */
 func (b *Brain) reconcile(ctx context.Context) {
-	b.refreshOfferings(ctx)
 	b.syncProviders(ctx)
 	b.syncManagedGateways(ctx)
 	b.provisionRegions(ctx)
@@ -69,48 +68,6 @@ func (b *Brain) reconcile(ctx context.Context) {
 
 	launches, terminates := b.decide(spentToday, spendErr)
 	b.execute(ctx, launches, terminates)
-}
-
-func (b *Brain) refreshOfferings(ctx context.Context) {
-	b.mu.Lock()
-	var due []RegionSettings
-	for _, r := range b.settings.Regions {
-		key := optimizer.RegionKey(r.Driver, r.Region)
-		// managed 地域的网络建好之前没有报价可查
-		if r.Gateway.Mode == "managed" && !b.job(key).networkReady {
-			continue
-		}
-		if r.Enabled && time.Since(b.offeringsAt[key]) >= 10*time.Minute {
-			due = append(due, r)
-		}
-	}
-	b.mu.Unlock()
-
-	for _, r := range due {
-		key := optimizer.RegionKey(r.Driver, r.Region)
-		p, ok := b.providers[r.Driver]
-		if !ok {
-			continue
-		}
-
-		list, err := p.Offerings(ctx, r.Region)
-
-		b.mu.Lock()
-		if err != nil {
-			log.Printf("[Warning] brain: offerings of %s: %v", key, err)
-			b.raiseAlert(Alert{
-				ID:       "driver:offerings:" + key,
-				Severity: "warning",
-				Kind:     "driver_error",
-				Message:  fmt.Sprintf("Cannot read offerings of %s: %v", key, err),
-			})
-		} else {
-			b.offerings[key] = list
-			b.offeringsAt[key] = time.Now()
-			b.clearAlert("driver:offerings:" + key)
-		}
-		b.mu.Unlock()
-	}
 }
 
 /**
@@ -221,7 +178,7 @@ func (b *Brain) adopt(ctx context.Context, driver string, ci cloud.Instance) {
 		},
 	}
 
-	off, ok := b.cheapestOffering(driver, ci.Region, ci.InstanceType)
+	off, ok := b.catalogOffering(driver, ci.Region, ci.Zone, ci.InstanceType)
 	if ok {
 		t.CPU = off.CPU
 		t.MemoryGiB = off.MemoryGiB
@@ -287,6 +244,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		})
 	}
 
+	b.checkMarkets(s)
 	b.finishRollout()
 
 	if b.control.Paused {
@@ -355,7 +313,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			return
 		}
 
-		off, ok := b.cheapestOffering(item.Driver, item.Region, item.InstanceType)
+		off, ok := b.cheapestOffering(s, item.Driver, item.Region, item.InstanceType)
 		if !ok {
 			return
 		}
@@ -551,14 +509,14 @@ func (b *Brain) terminate(ctx context.Context, a terminateAction) {
 }
 
 func (b *Brain) launch(ctx context.Context, a launchAction) {
-	backoffKey := optimizer.RegionKey(a.item.Driver, a.item.Region) + "/" + a.item.InstanceType
+	backoffKey := optimizer.RegionKey(a.item.Driver, a.item.Region) + "/" + a.offering.Zone + "/" + a.item.InstanceType
 
 	b.mu.Lock()
 	secret := b.gatewaySecret(a.gatewayID)
 	backoff := b.launchBackoff[backoffKey]
 	b.mu.Unlock()
 
-	// 连续失败的机型按退避时间再试, 余额不足这类错误不会每轮都打一次云 API
+	// 连续失败的可用区按退避时间再试, 退避期间候选里没有它, 方案会换别的可用区或机型
 	if backoff != nil && time.Now().Before(backoff.until) {
 		return
 	}
@@ -607,7 +565,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		delay := min(10*time.Second<<min(state.failures-1, 6), 10*time.Minute)
 		state.until = time.Now().Add(delay)
 
-		log.Printf("[Error] brain: launch %s in %s (failure %d, next try in %s): %v", a.item.InstanceType, rk, state.failures, delay, err)
+		log.Printf("[Error] brain: launch %s in %s %s (failure %d, next try in %s): %v", a.item.InstanceType, rk, a.offering.Zone, state.failures, delay, err)
 		b.raiseAlert(Alert{
 			ID:       "driver:launch:" + rk,
 			Severity: "warning",
@@ -619,8 +577,8 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			Severity: "warning",
 			Region:   a.item.Region,
 			Workload: a.item.Workload,
-			Message:  fmt.Sprintf("Launching %s in %s failed (%d in a row, next try in %s): %v", a.item.InstanceType, rk, state.failures, delay, err),
-			Data:     mustJSON(map[string]any{"instance_type": a.item.InstanceType, "error": err.Error(), "failures": state.failures, "retry_in_seconds": int(delay.Seconds())}),
+			Message:  fmt.Sprintf("Launching %s in %s failed (%d in a row, next try in %s): %v", a.item.InstanceType, a.offering.Zone, state.failures, delay, err),
+			Data:     mustJSON(map[string]any{"instance_type": a.item.InstanceType, "zone": a.offering.Zone, "error": err.Error(), "failures": state.failures, "retry_in_seconds": int(delay.Seconds())}),
 		})
 		return
 	}
@@ -744,12 +702,32 @@ func (b *Brain) onlineGateway(driver, region string) *gatewayState {
 }
 
 /**
- * cheapestOffering 找某个机型在地域里最便宜的可用区报价, 调用方要持有 mu。
+ * launchOfferings 列出地域里选机规则允许、能开、已经有价格的报价, 开机退避中的可用区不算; 调用方要持有 mu。
  */
-func (b *Brain) cheapestOffering(driver, region, instanceType string) (cloud.Offering, bool) {
+func (b *Brain) launchOfferings(s Settings, driver, region string) []cloud.Offering {
+	view := b.marketOf(driver, region, func(off cloud.Offering) bool {
+		return off.Launchable && s.Machines.rejects(off) == ""
+	}, true)
+
+	now := time.Now()
+	var list []cloud.Offering
+	for _, off := range view.offerings {
+		backoff := b.launchBackoff[optimizer.RegionKey(driver, region)+"/"+off.Zone+"/"+off.InstanceType]
+		if backoff != nil && now.Before(backoff.until) {
+			continue
+		}
+		list = append(list, off)
+	}
+	return list
+}
+
+/**
+ * cheapestOffering 找某个机型在地域里能开的最便宜的可用区报价, 调用方要持有 mu。
+ */
+func (b *Brain) cheapestOffering(s Settings, driver, region, instanceType string) (cloud.Offering, bool) {
 	var best cloud.Offering
 	found := false
-	for _, off := range b.offerings[optimizer.RegionKey(driver, region)] {
+	for _, off := range b.launchOfferings(s, driver, region) {
 		if off.InstanceType != instanceType {
 			continue
 		}
@@ -759,6 +737,90 @@ func (b *Brain) cheapestOffering(driver, region, instanceType string) (cloud.Off
 		}
 	}
 	return best, found
+}
+
+/**
+ * catalogOffering 找一台已有实例的规格和价格, 价格还没查到时 PricePerHour 为 0; 调用方要持有 mu。
+ */
+func (b *Brain) catalogOffering(driver, region, zone, instanceType string) (cloud.Offering, bool) {
+	cat, ok := b.markets[driver].catalogs[region]
+	if !ok {
+		return cloud.Offering{}, false
+	}
+
+	view := b.marketOf(driver, region, func(off cloud.Offering) bool {
+		return off.InstanceType == instanceType
+	}, true)
+	for _, off := range view.offerings {
+		if off.Zone == zone {
+			return off, true
+		}
+	}
+	for _, off := range cat.offerings {
+		if off.Zone == zone && off.InstanceType == instanceType {
+			return off, true
+		}
+	}
+	return cloud.Offering{}, false
+}
+
+/**
+ * checkMarkets 为启用地域的目录查询失败发告警, allow 名单里在所有启用地域都买不到的条目也发告警; 调用方要持有 mu。
+ */
+func (b *Brain) checkMarkets(s Settings) {
+	seen := map[string]bool{}
+	loaded := true
+
+	for _, r := range s.Regions {
+		if !r.Enabled {
+			continue
+		}
+		key := optimizer.RegionKey(r.Driver, r.Region)
+		cat, ok := b.markets[r.Driver].catalogs[r.Region]
+		if !ok || cat.at.IsZero() {
+			loaded = false
+			continue
+		}
+
+		if cat.err != "" {
+			loaded = false
+			b.raiseAlert(Alert{
+				ID:       "driver:catalog:" + key,
+				Severity: "warning",
+				Kind:     "driver_error",
+				Message:  fmt.Sprintf("Cannot read the spot catalog of %s: %s", key, cat.err),
+			})
+			continue
+		}
+		b.clearAlert("driver:catalog:" + key)
+
+		for _, off := range cat.offerings {
+			seen[off.InstanceType] = true
+			seen[off.Family] = true
+		}
+	}
+
+	for id := range b.alerts {
+		entry, ok := strings.CutPrefix(id, "machines:unavailable:")
+		if ok && (s.Machines.ListMode != "allow" || !slices.Contains(s.Machines.List, entry)) {
+			b.clearAlert(id)
+		}
+	}
+	for _, entry := range s.Machines.List {
+		id := "machines:unavailable:" + entry
+		if s.Machines.ListMode == "allow" && loaded && !seen[entry] {
+			b.raiseAlert(Alert{
+				ID:       id,
+				Severity: "warning",
+				Kind:     "instance_type_unavailable",
+				Message:  fmt.Sprintf("%s in the allow list is not sold as spot in any enabled region.", entry),
+			})
+			continue
+		}
+		if loaded {
+			b.clearAlert(id)
+		}
+	}
 }
 
 func demands(s Settings) []optimizer.Demand {

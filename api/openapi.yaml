@@ -611,8 +611,13 @@ paths:
   /drivers/{driver}/regions/{region}/offerings:
     get:
       tags: [drivers]
-      summary: Instance types and current spot prices in one region
-      description: Used by the settings form to pick allowed instance types.
+      summary: Spot offerings of every zone in one region
+      description: |
+        Every zone and spot instance type the cloud sells in the region, whether or not
+        the brain may launch it; `launchable` says if it would. Filters default to the
+        `machines` settings. The catalog and prices are read in the background and kept for
+        an hour, so the first call may return few items with `refreshing: true`; poll until
+        `refreshing` is false.
       operationId: listOfferings
       parameters:
         - name: driver
@@ -623,18 +628,36 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: instance_types
+          in: query
+          description: Comma-separated instance types to keep.
+          schema: { type: string }
+        - name: family_levels
+          in: query
+          description: Comma-separated levels to keep, of `entry`, `enterprise` and `credit_entry`; empty keeps every level. Types whose level is unknown are dropped when levels are given. Defaults to `machines.family_levels`.
+          schema: { type: string }
+        - name: arch
+          in: query
+          description: Empty keeps both. Defaults to `machines.arch`.
+          schema: { type: string, enum: [amd64, arm64, ""] }
+        - name: min_cpu
+          in: query
+          description: Defaults to `machines.min_cpu`.
+          schema: { type: integer, minimum: 0 }
+        - name: max_cpu
+          in: query
+          description: 0 means no limit. Defaults to `machines.max_cpu`.
+          schema: { type: integer, minimum: 0 }
+        - name: max_interruption_rate
+          in: query
+          description: Keep zones whose interruption rate is at most this, 0 to 1; empty means no limit. When set, zones without a rate are dropped. Defaults to `machines.max_interruption_rate`.
+          schema: { type: string }
       responses:
         "200":
           description: OK
           content:
             application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items: { $ref: "#/components/schemas/Offering" }
+              schema: { $ref: "#/components/schemas/OfferingList" }
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
@@ -665,24 +688,48 @@ paths:
   /drivers/{driver}/price-comparison:
     get:
       tags: [drivers]
-      summary: Spot prices of every region of a driver, cheapest first
+      summary: Spot prices of chosen regions of a driver, cheapest first
       description: |
-        Covers every region the account can use, enabled or not, and the instance types in
-        the driver config. Spot prices are read in the background and kept for an hour: the
-        first call returns no regions and `refreshing: true`; poll until `refreshing` is
-        false. Gateway prices are added when `gateway_instance_type` is given.
+        Covers the regions in `regions`, or the driver's regions in the settings, enabled or
+        not, and every spot instance type on sale that passes the filters. Filters default to the `machines` settings; the
+        allow or deny list never filters, it only sets `launchable`. Catalogs and prices are
+        read in the background and kept for an hour: the first calls return few prices and
+        `refreshing: true`; poll until `refreshing` is false. `pending_prices` counts what is
+        still queued. Gateway prices are added when `gateway_instance_type` is given.
       operationId: comparePrices
       parameters:
         - { name: driver, in: path, required: true, schema: { type: string } }
+        - name: regions
+          in: query
+          description: Comma-separated regions to compare, any of the driver's regions. Defaults to the driver's regions in the settings.
+          schema: { type: string }
+        - name: limit
+          in: query
+          description: How many instance types to return per region, cheapest per usable vCPU-hour first. Every type that passes the filters is still priced to find them.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 10 }
         - name: instance_types
           in: query
           description: Comma-separated instance types to keep.
           schema: { type: string }
-        - { name: min_cpu, in: query, schema: { type: integer, minimum: 0 } }
-        - { name: arch, in: query, schema: { type: string, enum: [amd64, arm64] } }
         - name: family_levels
           in: query
-          description: Comma-separated levels to keep, of `entry`, `enterprise` and `credit_entry`. Types whose level is unknown are dropped when this is given.
+          description: Comma-separated levels to keep, of `entry`, `enterprise` and `credit_entry`; empty keeps every level. Types whose level is unknown are dropped when levels are given. Defaults to `machines.family_levels`.
+          schema: { type: string }
+        - name: arch
+          in: query
+          description: Empty keeps both. Defaults to `machines.arch`.
+          schema: { type: string, enum: [amd64, arm64, ""] }
+        - name: min_cpu
+          in: query
+          description: Defaults to `machines.min_cpu`.
+          schema: { type: integer, minimum: 0 }
+        - name: max_cpu
+          in: query
+          description: 0 means no limit. Defaults to `machines.max_cpu`.
+          schema: { type: integer, minimum: 0 }
+        - name: max_interruption_rate
+          in: query
+          description: Keep zones whose interruption rate is at most this, 0 to 1; empty means no limit. When set, zones without a rate are dropped. Defaults to `machines.max_interruption_rate`.
           schema: { type: string }
         - name: gateway_instance_type
           in: query
@@ -861,7 +908,7 @@ components:
         severity: { type: string, enum: [warning, critical] }
         kind:
           type: string
-          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance]
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance, instance_type_unavailable]
         message: { type: string }
         since: { type: string, format: date-time }
         gateway_id: { type: [string, "null"] }
@@ -1182,13 +1229,14 @@ components:
 
     SettingsBody:
       type: object
-      required: [regions, budget, placement, workloads, images, gateway]
+      required: [regions, budget, placement, machines, workloads, images, gateway]
       properties:
         regions:
           type: array
           items: { $ref: "#/components/schemas/RegionSettings" }
         budget: { $ref: "#/components/schemas/BudgetSettings" }
         placement: { $ref: "#/components/schemas/PlacementSettings" }
+        machines: { $ref: "#/components/schemas/MachinePolicy" }
         workloads:
           type: array
           items: { $ref: "#/components/schemas/WorkloadSettings" }
@@ -1199,7 +1247,7 @@ components:
 
     RegionSettings:
       type: object
-      required: [driver, region, enabled, preference_weight, max_instances, instance_types, gateway]
+      required: [driver, region, enabled, preference_weight, max_instances, gateway]
       properties:
         gateway: { $ref: "#/components/schemas/RegionGateway" }
         driver: { type: string }
@@ -1210,10 +1258,6 @@ components:
           exclusiveMinimum: 0
           description: Above 1 favors the region, below 1 avoids it.
         max_instances: { type: integer, minimum: 0 }
-        instance_types:
-          type: array
-          description: Allowed instance types. Empty means every type the driver offers.
-          items: { type: string }
         max_spot_price:
           type: [number, "null"]
           description: Bid cap per instance-hour. Null follows the market price.
@@ -1336,6 +1380,41 @@ components:
           type: integer
           minimum: 1
           description: How long a new (region, instance type) runs before it gets real traffic.
+
+    MachinePolicy:
+      type: object
+      description: |
+        Which spot offerings the brain may launch workers on. A zone's offering must pass
+        every condition. The price comparison and offerings list use the conditions as
+        default filters, and mark offerings outside the policy with `launchable: false`.
+      required: [family_levels, arch, min_cpu, max_cpu, max_interruption_rate, list_mode, list]
+      properties:
+        family_levels:
+          type: array
+          description: Levels to allow; empty allows every level, including unknown ones.
+          items: { type: string, enum: [entry, enterprise, credit_entry] }
+        arch:
+          type: string
+          enum: [amd64, arm64, ""]
+          description: Empty allows both.
+        min_cpu: { type: integer, minimum: 0 }
+        max_cpu:
+          type: integer
+          minimum: 0
+          description: 0 means no limit; otherwise at least `min_cpu` and 2.
+        max_interruption_rate:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: Highest recent interruption rate of the zone and type. Null means no limit. When set, offerings without a rate are not launched.
+        list_mode:
+          type: string
+          enum: [allow, deny]
+          description: "`allow`: only launch what is in `list` (must not be empty). `deny`: launch anything except what is in `list`."
+        list:
+          type: array
+          description: Instance types (`ecs.u1-c1m1.2xlarge`) or families (`ecs.u1`). The console adds to it from the price comparison.
+          items: { type: string }
 
     WorkloadSettings:
       type: object
@@ -1508,6 +1587,27 @@ components:
               minimum: 0
               maximum: 1
               description: Recent spot interruption rate reported by the cloud, 0.03 meaning 3%. Null when the cloud gives none for this zone and type.
+            launchable:
+              type: boolean
+              description: The brain would launch workers on it under the current `machines` settings.
+            not_launchable_reason:
+              type: string
+              description: Why not, empty when `launchable` is true. Either the zone has no network gleaner can use, or the `machines` settings reject it.
+
+    OfferingList:
+      type: object
+      required: [items, refreshing, pending_prices]
+      properties:
+        items:
+          type: array
+          description: Priced offerings, sorted by zone and instance type.
+          items: { $ref: "#/components/schemas/Offering" }
+        refreshing:
+          type: boolean
+          description: The catalog is being read, or prices are still queued; poll again in a few seconds.
+        pending_prices:
+          type: integer
+          description: Instance types still waiting for a price; they appear in `items` once priced.
 
     GatewayQuote:
       type: object
@@ -1539,11 +1639,11 @@ components:
               description: When the cloud was asked; quotes are cached for an hour.
 
     OfferingPrice:
-      description: The cheapest zone of one instance type in a region.
+      description: The cheapest zone of one instance type in a region; a zone the brain can launch in is preferred over a cheaper one it cannot.
       allOf:
         - $ref: "#/components/schemas/MachineClass"
         - type: object
-          required: [instance_type, zone, cpu, memory_gib, arch, price_per_hour, price_per_vcpu_hour, price_per_gib_hour, currency, interruption_rate]
+          required: [instance_type, zone, cpu, memory_gib, arch, price_per_hour, price_per_vcpu_hour, price_per_usable_vcpu_hour, price_per_gib_hour, currency, interruption_rate, launchable, not_launchable_reason]
           properties:
             instance_type: { type: string }
             zone: { type: string }
@@ -1552,12 +1652,17 @@ components:
             arch: { type: string, enum: [amd64, arm64] }
             price_per_hour: { type: number }
             price_per_vcpu_hour: { type: number }
+            price_per_usable_vcpu_hour:
+              type: number
+              description: Price per hour divided by vCPUs minus the one kept for the system.
             price_per_gib_hour: { type: number }
             currency: { type: string }
             interruption_rate:
               type: [number, "null"]
               minimum: 0
               maximum: 1
+            launchable: { type: boolean }
+            not_launchable_reason: { type: string }
 
     RegionPrice:
       type: object
@@ -1568,13 +1673,13 @@ components:
           type: boolean
           description: The region is already enabled in the settings.
         cheapest:
-          description: The offering with the lowest price per vCPU-hour, null when the region has none.
+          description: The offering with the lowest price per usable vCPU-hour, null when the region has none.
           oneOf:
             - $ref: "#/components/schemas/OfferingPrice"
             - type: "null"
         offerings:
           type: array
-          description: Cheapest zone per instance type, sorted by price per vCPU-hour.
+          description: Cheapest zone per instance type, sorted by price per usable vCPU-hour, at most `limit` of them.
           items: { $ref: "#/components/schemas/OfferingPrice" }
         error:
           type: string
@@ -1588,17 +1693,20 @@ components:
 
     PriceComparison:
       type: object
-      required: [driver, as_of, refreshing, regions]
+      required: [driver, as_of, refreshing, pending_prices, regions]
       properties:
         driver: { type: string }
         as_of:
           type: [string, "null"]
           format: date-time
-          description: When the spot prices were read. Null before the first read has finished.
+          description: The oldest catalog or price used. Null before the first catalog has been read.
         refreshing:
           type: boolean
-          description: Prices are being read in the background; poll again in a few seconds.
+          description: Catalogs are being read or prices are still queued; poll again in a few seconds.
+        pending_prices:
+          type: integer
+          description: (region, instance type) pairs still waiting for a price.
         regions:
           type: array
-          description: Regions with prices first, cheapest per vCPU-hour first.
+          description: Regions with prices first, cheapest per usable vCPU-hour first.
           items: { $ref: "#/components/schemas/RegionPrice" }

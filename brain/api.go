@@ -912,34 +912,116 @@ func (b *Brain) handleListDrivers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Brain) handleListOfferings(w http.ResponseWriter, r *http.Request) {
-	p, ok := b.providers[r.PathValue("driver")]
+	driver := r.PathValue("driver")
+	region := r.PathValue("region")
+	if _, ok := b.providers[driver]; !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", driver))
+		return
+	}
+
+	b.mu.Lock()
+	policy := b.settings.Machines
+	b.mu.Unlock()
+	filter, ok := parsePriceFilter(w, r, policy)
 	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", r.PathValue("driver")))
 		return
 	}
 
-	list, err := p.Offerings(r.Context(), r.PathValue("region"))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
+	b.mu.Lock()
+	view := b.marketOf(driver, region, filter.match, false)
+	b.mu.Unlock()
+
+	if view.err != "" {
+		writeError(w, http.StatusBadGateway, "driver_error", view.err)
 		return
 	}
 
-	items := []Offering{}
-	for _, off := range list {
-		items = append(items, Offering{
-			Region:           off.Region,
-			Zone:             off.Zone,
-			InstanceType:     off.InstanceType,
-			CPU:              off.CPU,
-			MemoryGiB:        off.MemoryGiB,
-			Arch:             off.Arch,
-			PricePerHour:     off.PricePerHour,
-			Currency:         off.Currency,
-			InterruptionRate: off.InterruptionRate,
-			MachineClass:     machineClass(off),
+	resp := OfferingList{
+		Items:         []Offering{},
+		Refreshing:    view.refreshing || view.pending > 0,
+		PendingPrices: view.pending,
+	}
+	for _, off := range view.offerings {
+		reason := notLaunchable(policy, off)
+		resp.Items = append(resp.Items, Offering{
+			Region:              off.Region,
+			Zone:                off.Zone,
+			InstanceType:        off.InstanceType,
+			CPU:                 off.CPU,
+			MemoryGiB:           off.MemoryGiB,
+			Arch:                off.Arch,
+			PricePerHour:        off.PricePerHour,
+			Currency:            off.Currency,
+			InterruptionRate:    off.InterruptionRate,
+			Launchable:          reason == "",
+			NotLaunchableReason: reason,
+			MachineClass:        machineClass(off),
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+/**
+ * parsePriceFilter 读比价和机型列表的筛选参数, 没给的用选机规则的条件, 参数不对时已经写好 400。
+ */
+func parsePriceFilter(w http.ResponseWriter, r *http.Request, policy MachinePolicy) (priceFilter, bool) {
+	q := r.URL.Query()
+	filter := priceFilter{
+		familyLevels:        policy.FamilyLevels,
+		arch:                policy.Arch,
+		minCPU:              policy.MinCPU,
+		maxCPU:              policy.MaxCPU,
+		maxInterruptionRate: policy.MaxInterruptionRate,
+	}
+
+	if v := q.Get("instance_types"); v != "" {
+		filter.instanceTypes = strings.Split(v, ",")
+	}
+	if q.Has("family_levels") {
+		filter.familyLevels = nil
+		if v := q.Get("family_levels"); v != "" {
+			filter.familyLevels = strings.Split(v, ",")
+		}
+		for _, level := range filter.familyLevels {
+			if !slices.Contains(familyLevels, level) {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "family_levels must be a comma-separated list of entry, enterprise and credit_entry, or empty for any")
+				return priceFilter{}, false
+			}
+		}
+	}
+	if q.Has("arch") {
+		filter.arch = q.Get("arch")
+		if filter.arch != "" && filter.arch != "amd64" && filter.arch != "arm64" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "arch must be amd64, arm64 or empty for any")
+			return priceFilter{}, false
+		}
+	}
+	for _, p := range []struct {
+		name string
+		dst  *int
+	}{{"min_cpu", &filter.minCPU}, {"max_cpu", &filter.maxCPU}} {
+		if !q.Has(p.name) {
+			continue
+		}
+		n, err := strconv.Atoi(q.Get(p.name))
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", p.name+" must be a non-negative integer, 0 meaning no limit")
+			return priceFilter{}, false
+		}
+		*p.dst = n
+	}
+	if q.Has("max_interruption_rate") {
+		filter.maxInterruptionRate = nil
+		if v := q.Get("max_interruption_rate"); v != "" {
+			rate, err := strconv.ParseFloat(v, 64)
+			if err != nil || rate < 0 || rate > 1 {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "max_interruption_rate must be between 0 and 1, or empty for no limit")
+				return priceFilter{}, false
+			}
+			filter.maxInterruptionRate = &rate
+		}
+	}
+	return filter, true
 }
 
 func (b *Brain) handleGatewayPrice(w http.ResponseWriter, r *http.Request) {
@@ -988,29 +1070,15 @@ func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
-	filter := priceFilter{arch: q.Get("arch")}
-	if v := q.Get("instance_types"); v != "" {
-		filter.instanceTypes = strings.Split(v, ",")
-	}
-	if v := q.Get("family_levels"); v != "" {
-		filter.familyLevels = strings.Split(v, ",")
-		for _, level := range filter.familyLevels {
-			if !slices.Contains([]string{"entry", "enterprise", "credit_entry"}, level) {
-				writeError(w, http.StatusBadRequest, "invalid_argument", "family_levels must be a comma-separated list of entry, enterprise and credit_entry")
-				return
-			}
-		}
-	}
-	if v := q.Get("min_cpu"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "min_cpu must be a non-negative integer")
-			return
-		}
-		filter.minCPU = n
+	b.mu.Lock()
+	policy := b.settings.Machines
+	b.mu.Unlock()
+	filter, ok := parsePriceFilter(w, r, policy)
+	if !ok {
+		return
 	}
 
+	q := r.URL.Query()
 	gatewayType := q.Get("gateway_instance_type")
 	months, bandwidth := 1, 1
 	if gatewayType != "" {
@@ -1023,24 +1091,65 @@ func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	b.mu.Lock()
-	snap := b.pricesOf(driver)
-	enabled := map[string]bool{}
-	for _, rs := range b.settings.Regions {
-		if rs.Driver == driver && rs.Enabled {
-			enabled[rs.Region] = true
+	available, err := b.providers[driver].Regions(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
+		return
+	}
+
+	limit := 10
+	if q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "limit must be 1 to 200")
+			return
 		}
 	}
-	resp := PriceComparison{
-		Driver:     driver,
-		Refreshing: snap.refreshing,
-		Regions:    b.comparePrices(snap, filter, enabled),
+
+	var regions []string
+	if v := q.Get("regions"); v != "" {
+		regions = strings.Split(v, ",")
+		for _, region := range regions {
+			if !slices.Contains(available, region) {
+				writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("region %q is not one of %s's regions", region, driver))
+				return
+			}
+		}
 	}
-	if !snap.at.IsZero() {
-		at := snap.at
-		resp.AsOf = &at
+
+	b.mu.Lock()
+	enabled := map[string]bool{}
+	for _, rs := range b.settings.Regions {
+		if rs.Driver != driver {
+			continue
+		}
+		enabled[rs.Region] = rs.Enabled
+		if q.Get("regions") == "" {
+			regions = append(regions, rs.Region)
+		}
+	}
+
+	resp := PriceComparison{
+		Driver:  driver,
+		Regions: []RegionPrice{},
+	}
+	var oldest time.Time
+	for _, region := range regions {
+		view := b.marketOf(driver, region, filter.match, false)
+		resp.Regions = append(resp.Regions, comparePrices(policy, region, enabled[region], view, limit))
+		resp.Refreshing = resp.Refreshing || view.refreshing || view.pending > 0
+		resp.PendingPrices += view.pending
+		if !view.asOf.IsZero() && (oldest.IsZero() || view.asOf.Before(oldest)) {
+			oldest = view.asOf
+		}
 	}
 	b.mu.Unlock()
+
+	sortRegionPrices(resp.Regions)
+	if !oldest.IsZero() {
+		at := oldest.UTC()
+		resp.AsOf = &at
+	}
 
 	if gatewayType != "" {
 		b.attachGatewayPrices(r.Context(), driver, resp.Regions, gatewayType, months, bandwidth)

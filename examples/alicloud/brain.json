@@ -22,12 +22,6 @@
         "categories": ["cloud_essd_entry", "cloud_auto", "cloud_essd"],
         "size_gib": 20
       },
-      "instance_types": [
-        "ecs.e-c1m1.large",
-        "ecs.u1-c1m1.2xlarge",
-        "ecs.u1-c1m2.2xlarge",
-        "ecs.c7.2xlarge"
-      ],
       "base_image_family": "acs:ubuntu_24_04_x64",
       "builder_instance_type": "ecs.c7.2xlarge",
       "regions": {
@@ -49,7 +43,6 @@
         "enabled": true,
         "preference_weight": 1,
         "max_instances": 2,
-        "instance_types": [],
         "max_spot_price": null,
         "gateway": {
           "mode": "external"
@@ -61,7 +54,6 @@
         "enabled": true,
         "preference_weight": 0.5,
         "max_instances": 2,
-        "instance_types": [],
         "max_spot_price": null,
         "gateway": {
           "mode": "managed",
@@ -81,6 +73,15 @@
       "optimizer": "cost",
       "stability_weight": 1,
       "benchmark_minutes": 10
+    },
+    "machines": {
+      "family_levels": ["enterprise"],
+      "arch": "amd64",
+      "min_cpu": 2,
+      "max_cpu": 32,
+      "max_interruption_rate": 0.05,
+      "list_mode": "deny",
+      "list": []
     },
     "workloads": [
       {
