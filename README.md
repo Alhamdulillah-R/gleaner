@@ -1,0 +1,188 @@
+# Gleaner
+
+**Gleaner harvests spare cloud capacity.**
+
+Gleaner runs stateless services on spot instances across regions and machine types.
+It picks the cheapest placement that still meets your throughput and latency targets,
+drains workers when the cloud reclaims them, and launches replacements automatically.
+
+> **Status: design phase.** No release yet. This README describes the intended design;
+> the roadmap below tracks what exists.
+
+## Why
+
+Spot capacity is the same hardware as on-demand, sold at a fraction of the price.
+In December 2026 we measured Tencent Cloud spot prices at 8%–20% of on-demand.
+The catch is that the cloud can take the machine back with about two minutes' notice.
+
+For a stateless service that catch is an engineering problem. It is not a reason to pay
+five times more. Gleaner solves it once, so the service itself does not have to:
+
+- **Reclaim is a routine event.** A reclaimed worker stops taking new work, finishes what
+  it has, and a replacement boots from a pre-baked image.
+- **Placement is measured.** Gleaner chooses regions and machine types from observed
+  throughput, p95 latency and reclaim rate, not from spec sheets.
+- **Risk is spread on purpose.** Each service runs as two replicas in regions whose
+  reclaims are uncorrelated. One replica is sized to carry the peak while the other recovers.
+
+## How it differs
+
+| | Gleaner | Kubernetes node autoscalers | Single-region cloud autoscaling groups |
+|---|---|---|---|
+| Needs Kubernetes | No | Yes | No |
+| Chooses across regions by measured cost | Yes | No | No |
+| Drains workers on reclaim notice | Yes | Partly | Varies by cloud |
+| Placement objective | Cost per unit of measured throughput | Fit pending pods | Desired capacity |
+
+Gleaner targets services that are stateless, retryable and CPU- or memory-bound,
+such as computation APIs, workers that render, transcode or hash, and batch-style RPC backends.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph CP["Control plane"]
+        B["gleaner brain<br/>pricing · placement · desired capacity"]
+    end
+
+    C["Clients"]
+
+    subgraph R1["Region A"]
+        G1["gleaner gateway<br/>on-demand · fixed bandwidth"]
+        W1["spot worker<br/>gleaner agent + service"]
+        W2["spot worker<br/>gleaner agent + service"]
+        G1 -- private network --> W1 & W2
+    end
+
+    subgraph R2["Region B"]
+        G2["gleaner gateway"]
+        W3["spot worker<br/>gleaner agent + service"]
+        G2 -- private network --> W3
+    end
+
+    CLOUD["Cloud provider API"]
+
+    C -- "gRPC, weighted by gateway capacity" --> G1 & G2
+    G1 & G2 -- "heartbeat: capacity, reclaims, versions" --> B
+    B -- launch / terminate --> CLOUD
+```
+
+| Component | Runs on | Role |
+|---|---|---|
+| `gleaner brain` | Any always-on host | Collects heartbeats, scores placements, launches and terminates instances, enforces spending caps |
+| `gleaner gateway` | One on-demand instance per region | Single entry point for the region; routes requests to healthy workers over the private network and stops routing to workers that are draining |
+| `gleaner agent` | Every spot instance | Watches for reclaim notices, registers with the regional gateway, reports health, runs the service container |
+| `gleaner` CLI | Your machine | Inspects state, runs benchmarks, previews placement plans |
+
+### Design rules
+
+1. **The control plane is not on the data path.** Requests go client → gateway → worker.
+   If the brain is down, nothing is replaced, but traffic keeps flowing to existing capacity.
+2. **Reclaim means drain, not drop.** On notice the gateway stops sending new work to the
+   worker and lets in-flight work finish. Requests that do not finish are retried by the
+   client on another gateway, so requests must be retryable.
+3. **Boot fast.** Workers boot from a custom image with the service image already loaded.
+   Nothing is pulled at startup.
+4. **One core for the system.** The agent pins the service to cores `1..N-1` with
+   `--cpuset-cpus` and leaves 1 GiB of memory unallocated. A saturated service then cannot
+   starve the reclaim watcher, and an OOM never selects the agent.
+5. **Hard spending limits.** Maximum instances per region and maximum spend per hour are
+   enforced by the brain. Any instance carrying the Gleaner tag that has not registered
+   within a configured time after boot is terminated.
+6. **No canary.** Heartbeats carry the image version. A new version means a new image,
+   and the brain replaces every worker still on the old one.
+
+## Placement
+
+For every (region, machine type) pair Gleaner computes
+
+```
+effective cost = (instance price + share of gateway bandwidth) / measured throughput
+                 × (1 + stability weight × reclaim rate)
+                 / region preference weight
+```
+
+and finds the minimum-cost combination for which total concurrency meets the target and
+measured p95 latency stays within the SLA. The search space is small, so exhaustive search
+is enough.
+
+Two weights are left to you:
+
+- **stability weight**: how much a high reclaim rate should cost
+- **region preference weight**: bias toward or away from specific regions
+
+Throughput, p95 and reclaim rate are accumulated from heartbeats. A region or machine type
+that has never run the service gets a benchmark round before it receives real traffic.
+
+## Plugins
+
+Gleaner is built around four interfaces. Implementations register themselves at compile
+time, the same way `database/sql` drivers do.
+
+```go
+// Provider talks to a cloud: prices, launch, terminate, list.
+type Provider interface {
+    Offerings(ctx context.Context, region string) ([]Offering, error)
+    Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
+    Terminate(ctx context.Context, ids []string) error
+    List(ctx context.Context, tags map[string]string) ([]Instance, error)
+}
+
+// ReclaimWatcher runs inside the agent and reports the provider's reclaim notice.
+type ReclaimWatcher interface {
+    Watch(ctx context.Context) (<-chan ReclaimNotice, error)
+}
+
+// Optimizer turns observed state and demand into a placement plan.
+type Optimizer interface {
+    Plan(state ClusterState, demand Demand) (Plan, error)
+}
+
+// Workload describes the service: image, health check, concurrency per core.
+type Workload interface {
+    Spec() WorkloadSpec
+}
+```
+
+| Plugin | Built in |
+|---|---|
+| Provider / ReclaimWatcher | `tencentcloud` (CVM spot), `local` (runs workers as local processes, for development and CI) |
+| Optimizer | `cost` (the formula above) |
+| Workload | `container` (any OCI image with an HTTP health check) |
+
+An out-of-process gRPC protocol for third-party providers is planned, so that a new cloud
+can be added without forking Gleaner.
+
+## Relay mode (optional)
+
+Some workers should compute but should not reach the network themselves. They may need to
+stay sandboxed, or the client may need to keep its own network identity. In relay mode,
+each outbound request the worker needs is sent back to the client over the same gRPC
+stream. The client performs the request and streams the response back to the worker.
+
+Relay traffic is compressed with zstd. Stable static resources can be listed in a URL
+allowlist: the client sends a content hash first and only sends the body when the worker
+does not already have it.
+
+Because one call may take several round trips, the latency between client and gateway
+adds up quickly. Placement therefore uses measured end-to-end latency instead of
+theoretical values.
+
+## Roadmap
+
+| Version | Scope |
+|---|---|
+| v0.1 | `tencentcloud` and `local` providers, agent, single-region gateway, reclaim drain and replacement, spending limits |
+| v0.2 | Multiple regions, client-side weighted routing and failover between two replicas, relay mode |
+| v0.3 | Brain adjusts desired capacity per region from measured data, built-in benchmark rounds |
+| Later | More providers, out-of-process provider protocol |
+
+## Non-goals
+
+- Stateful workloads and anything that needs checkpointing
+- Replacing Kubernetes or a general-purpose scheduler
+- Long-running jobs that cannot be retried
+
+## License
+
+Apache-2.0

@@ -1,0 +1,26 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test and profiling output
+*.test
+*.out
+*.prof
+coverage.*
+
+# Local workspace
+go.work
+go.work.sum
+.env
+.env.*
+
+# Editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
