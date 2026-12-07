@@ -66,7 +66,8 @@
         "gateway": {
           "mode": "managed",
           "instance_type": "ecs.e-c1m1.large",
-          "public_bandwidth_mbps": 20
+          "public_bandwidth_mbps": 20,
+          "period_months": 1
         }
       }
     ],

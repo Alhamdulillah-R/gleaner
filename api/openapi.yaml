@@ -794,7 +794,7 @@ components:
         severity: { type: string, enum: [warning, critical] }
         kind:
           type: string
-          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup]
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance]
         message: { type: string }
         since: { type: string, format: date-time }
         gateway_id: { type: [string, "null"] }
@@ -810,7 +810,7 @@ components:
         status:
           type: string
           enum: [online, lost, provisioning]
-          description: "`provisioning`: the brain launched this gateway and is waiting for its first heartbeat; the address fields are empty."
+          description: "`provisioning`: the brain bought this gateway and is waiting for its first heartbeat; the address fields are empty."
         public_addr: { type: string, examples: ["116.62.213.60:17443"] }
         private_addr: { type: string }
         version: { type: string }
@@ -870,6 +870,7 @@ components:
             rollout: replaced by an instance on the current version.
             drained: drained by its gateway without a request from the brain.
             manual: released or drained from the API.
+            gateway_gone: its managed gateway expired or was released by hand; it cannot reach a new one.
             register_timeout: never registered at its gateway in time.
             unhealthy: failed its health check three times in a row.
             lost: disappeared from the cloud without a reclaim notice.
@@ -978,6 +979,9 @@ components:
         - gateway.launched
         - gateway.enrolled
         - gateway.released
+        - gateway.renewal_changed
+        - gateway.updated
+        - gateway.maintenance_failed
         - region.network_ready
         - region.setup_failed
         - image.build_started
@@ -1155,17 +1159,25 @@ components:
           type: string
           enum: [managed, external]
           description: |
-            `managed`: the brain creates the network, builds the image and runs an
-            on-demand gateway instance itself; enabling the region is all it takes.
-            Only drivers listed in `Driver.managed_regions` support it.
+            `managed`: the brain creates the network, builds the image and buys a
+            subscription (monthly) gateway instance itself; enabling the region is all it
+            takes. Only drivers with `Driver.managed_regions` support it.
+            The brain never deletes a managed gateway. It upgrades and repairs it in place,
+            and when the region no longer needs it, it turns auto-renew off so the
+            instance is released when it expires. Enabling the region again before that
+            turns auto-renew back on and keeps the same instance and IP.
             `external`: you deploy the network, image and gateway yourself.
         instance_type:
           type: string
-          description: Required for `managed`. The gateway is an on-demand instance, not spot.
+          description: Required for `managed`. Pick from the region's offerings; their prices are spot prices, not the gateway's.
         public_bandwidth_mbps:
           type: integer
           minimum: 1
           description: Required for `managed`. Public bandwidth of the gateway, billed by traffic.
+        period_months:
+          type: integer
+          enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36]
+          description: Required for `managed`. Months paid at purchase; after that it renews monthly.
 
     RegionStatus:
       type: object
@@ -1207,7 +1219,7 @@ components:
 
     RegionGatewayInstance:
       type: object
-      required: [id, instance_id, public_ip, private_ip, launched_at, enrolled_at]
+      required: [id, instance_id, public_ip, private_ip, launched_at, enrolled_at, expires_at, auto_renew, up_to_date]
       properties:
         id: { type: string }
         instance_id: { type: string }
@@ -1218,6 +1230,16 @@ components:
           type: [string, "null"]
           format: date-time
           description: Null until the gateway has fetched its credentials from the brain.
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: End of the paid period. Null until the brain has read it from the cloud.
+        auto_renew:
+          type: boolean
+          description: False once the region no longer needs the gateway; it is then released at `expires_at`.
+        up_to_date:
+          type: boolean
+          description: The gateway runs the same gleaner binary as the brain. When false the brain reinstalls it in place, which interrupts traffic for a few seconds.
 
     BudgetSettings:
       type: object

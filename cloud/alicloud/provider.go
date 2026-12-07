@@ -563,7 +563,8 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 	if err != nil {
 		return cloud.Instance{}, err
 	}
-	category, found, err := p.diskCategory(ctx, client, spec.Region, spec.Zone, spec.InstanceType, !spec.OnDemand)
+	spot := spec.SubscriptionMonths == 0
+	category, found, err := p.diskCategory(ctx, client, spec.Region, spec.Zone, spec.InstanceType, spot)
 	if err != nil {
 		return cloud.Instance{}, err
 	}
@@ -589,8 +590,13 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 		ClientToken:  dara.String(rand.Text()),
 	}
 
-	if spec.OnDemand {
-		req.SpotStrategy = dara.String("NoSpot")
+	if !spot {
+		req.InstanceChargeType = dara.String("PrePaid")
+		req.Period = dara.Int32(int32(spec.SubscriptionMonths))
+		req.PeriodUnit = dara.String("Month")
+		req.AutoRenew = dara.Bool(true)
+		req.AutoRenewPeriod = dara.Int32(1)
+		req.AutoPay = dara.Bool(true)
 	} else {
 		req.SpotStrategy = dara.String("SpotAsPriceGo")
 		req.SpotDuration = dara.Int32(int32(*p.cfg.SpotDurationHours))
@@ -813,6 +819,13 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 		PublicIP:     publicIP,
 		LaunchedAt:   launchedAt,
 		Tags:         tags,
+	}
+	if dara.StringValue(raw.InstanceChargeType) == "PrePaid" {
+		expiresAt, err := time.Parse("2006-01-02T15:04Z", dara.StringValue(raw.ExpiredTime))
+		if err != nil {
+			return cloud.Instance{}, false, fmt.Errorf("alicloud: expired time of %s: %w", id, err)
+		}
+		inst.ExpiresAt = &expiresAt
 	}
 	return inst, true, nil
 }

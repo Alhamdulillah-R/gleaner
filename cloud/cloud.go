@@ -38,8 +38,8 @@ type LaunchSpec struct {
 	// 出价上限, 0 表示跟随市场价
 	MaxPricePerHour float64
 	Tags            map[string]string
-	// 按量付费的普通实例, gateway 和做镜像的临时机用
-	OnDemand bool
+	// 大于 0 时买包年包月实例, 按这个月数购买并按月自动续费, gateway 用
+	SubscriptionMonths int
 	// 公网出带宽 Mbps, 0 表示不分配公网 IP
 	PublicBandwidthMbps int
 }
@@ -65,6 +65,8 @@ type Instance struct {
 	PublicIP     string
 	LaunchedAt   time.Time
 	Tags         map[string]string
+	// 包年包月实例的到期时间, 其他实例为 nil
+	ExpiresAt *time.Time
 }
 
 /**
@@ -125,6 +127,16 @@ type ImageBuilder interface {
 	// progress 收到每个阶段的说明, 失败时 error 里带上脚本输出
 	BuildImage(ctx context.Context, spec ImageBuildSpec, progress func(stage string)) (string, error)
 	DeleteImage(ctx context.Context, region, imageID string) error
+}
+
+/**
+ * InstanceManager 是可选能力: 原地维护长期运行的实例, brain 用它管包年包月的 gateway。
+ */
+type InstanceManager interface {
+	// 开关包年包月实例的自动续费, 关掉后实例到期释放
+	SetAutoRenew(ctx context.Context, region, instanceID string, renew bool) error
+	// 在实例上以 root 跑 shell 脚本, 返回输出, 脚本失败时 error 里带输出
+	RunScript(ctx context.Context, region, instanceID, script string) (string, error)
 }
 
 /**

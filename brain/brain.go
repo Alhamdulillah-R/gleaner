@@ -45,6 +45,8 @@ type Brain struct {
 	regionJobs map[string]*regionJob
 	// 做镜像时发给临时机的 gleaner, 按平台
 	binaries map[string]binaryFile
+	// 按 "地域/机型"
+	launchBackoff map[string]*launchBackoff
 }
 
 /**
@@ -96,6 +98,8 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		alerts:      map[string]Alert{},
 		managed:     map[string]*managedGateway{},
 		regionJobs:  map[string]*regionJob{},
+
+		launchBackoff: map[string]*launchBackoff{},
 	}
 
 	b.binaries, err = loadBinaries(cfg.Binaries)
@@ -248,7 +252,8 @@ func (b *Brain) managedDrivers() []string {
 	for name, p := range b.providers {
 		_, network := p.(cloud.NetworkProvisioner)
 		_, images := p.(cloud.ImageBuilder)
-		if network && images {
+		_, instances := p.(cloud.InstanceManager)
+		if network && images && instances {
 			names = append(names, name)
 		}
 	}

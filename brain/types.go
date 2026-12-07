@@ -239,10 +239,12 @@ type RegionSettings struct {
 }
 
 type RegionGateway struct {
-	// managed: brain 建网络、做镜像、开按量实例当 gateway; external: 自己部署的 gateway
+	// managed: brain 建网络、做镜像、买包年包月实例当 gateway; external: 自己部署的 gateway
 	Mode                string `json:"mode"`
 	InstanceType        string `json:"instance_type,omitempty"`
 	PublicBandwidthMbps int    `json:"public_bandwidth_mbps,omitempty"`
+	// 首次购买的月数, 之后按月自动续费
+	PeriodMonths int `json:"period_months,omitempty"`
 }
 
 type BudgetSettings struct {
@@ -310,6 +312,11 @@ type RegionGatewayInstance struct {
 	PrivateIP  string     `json:"private_ip"`
 	LaunchedAt time.Time  `json:"launched_at"`
 	EnrolledAt *time.Time `json:"enrolled_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	// 关掉后到期释放
+	AutoRenew bool `json:"auto_renew"`
+	// 跑的 gleaner 和 brain 发的是同一个
+	UpToDate bool `json:"up_to_date"`
 }
 
 type ImageSettings struct {

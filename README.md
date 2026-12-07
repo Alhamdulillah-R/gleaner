@@ -72,7 +72,7 @@ flowchart TB
     C["Clients"]
 
     subgraph R1["Region A"]
-        G1["gleaner gateway<br/>on-demand · fixed bandwidth"]
+        G1["gleaner gateway<br/>subscription · fixed bandwidth"]
         W1["spot worker<br/>gleaner agent + service"]
         W2["spot worker<br/>gleaner agent + service"]
         G1 -- private network --> W1 & W2
@@ -94,7 +94,7 @@ flowchart TB
 | Component | Runs on | Role |
 |---|---|---|
 | `gleaner brain` | Any always-on host | Collects heartbeats, scores placements, launches and terminates instances, enforces spending caps |
-| `gleaner gateway` | One on-demand instance per region | Single entry point for the region; routes requests to healthy workers over the private network and stops routing to workers that are draining |
+| `gleaner gateway` | One subscription instance per region | Single entry point for the region; routes requests to healthy workers over the private network and stops routing to workers that are draining |
 | `gleaner agent` | Every spot instance | Watches for reclaim notices, registers with the regional gateway, reports health, runs the service container |
 | `gleaner` CLI | Your machine | Inspects state, runs benchmarks, previews placement plans |
 
@@ -149,7 +149,7 @@ Then enable a region with a managed gateway in the settings:
   "driver": "alicloud",
   "region": "ap-northeast-1",
   "enabled": true,
-  "gateway": { "mode": "managed", "instance_type": "ecs.e-c1m1.large", "public_bandwidth_mbps": 20 }
+  "gateway": { "mode": "managed", "instance_type": "ecs.e-c1m1.large", "public_bandwidth_mbps": 20, "period_months": 1 }
 }
 ```
 
@@ -158,14 +158,24 @@ The brain then, in the background:
 1. creates a VPC, a vswitch in every zone and a security group, all tagged `gleaner-network`;
 2. builds an image on a temporary spot instance: it installs gleaner as the `gleaner-node`
    service and runs every workload's `setup` script;
-3. launches an on-demand gateway from that image. The gateway exchanges a one-time token
-   for its own secret and starts heartbeating;
+3. buys a subscription gateway from that image, paid for `period_months` and then renewed
+   monthly. The gateway exchanges a one-time token for its own secret and starts
+   heartbeating;
 4. launches spot workers as usual.
 
 `GET /api/v1/regions` and the `region.*`, `image.*` and `gateway.*` events show progress.
 Changing a workload's `setup` or the brain's binary builds new images and rolls the
-workers over. Images the brain built are deleted once nothing runs on them. Disabling the
-region releases its gateway after the last worker is gone.
+workers over. Images the brain built are deleted once nothing runs on them.
+
+The gateway is a subscription instance so it is never reclaimed and keeps its public IP.
+The brain never deletes it and never buys a second one for a region on its own:
+
+- When the brain's binary changes, it reinstalls gleaner on the gateway in place through
+  the cloud's remote command service. Traffic stops for a few seconds.
+- A gateway that has not enrolled 10 minutes after purchase is repaired the same way.
+- Disabling the region turns auto-renew off once the last worker is gone; the gateway is
+  released when its paid period ends. Enabling the region before that turns auto-renew
+  back on.
 
 Measured on Alibaba Cloud, enabling `ap-northeast-1` with no VPC, image or gateway there,
 brain in `ap-southeast-1`:

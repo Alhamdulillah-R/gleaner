@@ -28,6 +28,14 @@ type launchAction struct {
 	maxPrice     float64
 }
 
+/**
+ * launchBackoff 是一个 (地域, 机型) 连续开机失败的次数和下次能试的时间。
+ */
+type launchBackoff struct {
+	failures int
+	until    time.Time
+}
+
 type terminateAction struct {
 	id     string
 	driver string
@@ -543,9 +551,17 @@ func (b *Brain) terminate(ctx context.Context, a terminateAction) {
 }
 
 func (b *Brain) launch(ctx context.Context, a launchAction) {
+	backoffKey := optimizer.RegionKey(a.item.Driver, a.item.Region) + "/" + a.item.InstanceType
+
 	b.mu.Lock()
 	secret := b.gatewaySecret(a.gatewayID)
+	backoff := b.launchBackoff[backoffKey]
 	b.mu.Unlock()
+
+	// 连续失败的机型按退避时间再试, 余额不足这类错误不会每轮都打一次云 API
+	if backoff != nil && time.Now().Before(backoff.until) {
+		return
+	}
 
 	userData, err := json.Marshal(wire.UserData{
 		Role:     wire.RoleAgent,
@@ -582,7 +598,16 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 
 	rk := optimizer.RegionKey(a.item.Driver, a.item.Region)
 	if err != nil {
-		log.Printf("[Error] brain: launch %s in %s: %v", a.item.InstanceType, rk, err)
+		state := b.launchBackoff[backoffKey]
+		if state == nil {
+			state = &launchBackoff{}
+			b.launchBackoff[backoffKey] = state
+		}
+		state.failures++
+		delay := min(10*time.Second<<min(state.failures-1, 6), 10*time.Minute)
+		state.until = time.Now().Add(delay)
+
+		log.Printf("[Error] brain: launch %s in %s (failure %d, next try in %s): %v", a.item.InstanceType, rk, state.failures, delay, err)
 		b.raiseAlert(Alert{
 			ID:       "driver:launch:" + rk,
 			Severity: "warning",
@@ -594,11 +619,12 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			Severity: "warning",
 			Region:   a.item.Region,
 			Workload: a.item.Workload,
-			Message:  fmt.Sprintf("Launching %s in %s failed: %v", a.item.InstanceType, rk, err),
-			Data:     mustJSON(map[string]string{"instance_type": a.item.InstanceType, "error": err.Error()}),
+			Message:  fmt.Sprintf("Launching %s in %s failed (%d in a row, next try in %s): %v", a.item.InstanceType, rk, state.failures, delay, err),
+			Data:     mustJSON(map[string]any{"instance_type": a.item.InstanceType, "error": err.Error(), "failures": state.failures, "retry_in_seconds": int(delay.Seconds())}),
 		})
 		return
 	}
+	delete(b.launchBackoff, backoffKey)
 	b.clearAlert("driver:launch:" + rk)
 
 	launchedAt := ci.LaunchedAt.UTC()
