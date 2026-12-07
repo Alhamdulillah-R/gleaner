@@ -156,15 +156,16 @@ The brain then, in the background:
 
 1. creates a VPC, a vswitch in every zone and a security group, all tagged `gleaner-network`;
 2. builds an image on a temporary spot instance: it installs gleaner as the `gleaner-node`
-   service and runs every workload's `setup` script;
+   service, and docker;
 3. buys a subscription gateway from that image, paid for `period_months` and then renewed
    monthly. The gateway exchanges a one-time token for its own secret and starts
    heartbeating;
 4. launches spot workers as usual.
 
 `GET /api/v1/regions` and the `region.*`, `image.*` and `gateway.*` events show progress.
-Changing a workload's `setup` or the brain's binary builds new images and rolls the
-workers over. Images the brain built are deleted once nothing runs on them.
+Changing the brain's binary builds new images and replaces the workers. Changing a
+workload only redeploys it in place, see [Workload](#workload). Images the brain built are
+deleted once nothing runs on them.
 
 The gateway is a subscription instance so it is never reclaimed and keeps its public IP.
 The brain never deletes it and never buys a second one for a region on its own:
@@ -383,19 +384,40 @@ never scales a running service to zero because the full target is out of reach.
 
 ### Workload
 
-A workload kind knows how to start the service on a worker. The agent gives it the cores
-left after reserving one for the system and the number of slots the machine has, as
-`GLEANER_CORES` and `GLEANER_SLOTS` in the service's environment; the gateway
-health-checks the service over HTTP.
+A workload is a Python script with a `deploy()` function, plus environment variables.
+Every worker runs it as root at boot and whenever the workload changes. `deploy()`
+starts the service so that it listens on `PORT`, or replaces the one a previous deploy
+started, and returns `True`. The gateway then health-checks the service over HTTP and
+sends it work.
 
-```go
-type Workload interface {
-    Start(ctx context.Context, spec Spec, cores, slots int) (Running, error)
-}
+```python
+import os
+import subprocess
+
+
+def deploy():
+    archive = os.path.join(os.environ["GLEANER_ARTIFACTS"], "solver.tar.gz")
+    subprocess.run(["docker", "load", "-i", archive], check=True)
+    subprocess.run(["docker", "rm", "-f", "solver"], check=False)
+    subprocess.run(
+        ["docker", "run", "-d", "--name", "solver", "-p", os.environ["PORT"] + ":8080", "solver:latest"],
+        check=True
+    )
+    return True
 ```
 
-Built in: `container` (any OCI image already present on the worker, pinned to cores
-`1..N-1`) and `process` (a local command, for development with the `local` driver).
+Pull from a registry, or upload the image or a tar.gz to the brain (`PUT
+/api/v1/artifacts/{name}`) and list it in the workload's `artifacts`. Workers download
+uploaded files through their gateway, which fetches each one from the brain once.
+Several workloads can share one script from `scripts` and differ only in their env. See
+[docs/workloads.md](docs/workloads.md) for the full contract.
+
+Changing the script, the env or an uploaded file, or pressing redeploy, updates the
+workers in place, one per group at a time: the gateway stops giving the worker new work,
+waits for in-flight requests, the worker runs `deploy()` with the new revision, and takes
+work again once healthy. If `deploy()` fails, the rollout stops there: the other workers
+keep serving the old revision and no worker is launched with the failing one until the
+workload changes again.
 
 An out-of-process gRPC protocol for third-party plugins is planned, so that a new cloud
 can be added without forking Gleaner.

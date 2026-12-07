@@ -1,6 +1,8 @@
 package brain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,6 +104,22 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 	errs = append(errs, validateMachines(s.Machines)...)
 
 	namePattern := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	envPattern := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+	scripts := map[string]bool{}
+	for i, sc := range s.Scripts {
+		p := fmt.Sprintf("scripts[%d]", i)
+		if !namePattern.MatchString(sc.Name) {
+			bad("%s.name %q must match %s", p, sc.Name, namePattern)
+		}
+		if scripts[sc.Name] {
+			bad("%s.name %q is used twice", p, sc.Name)
+		}
+		scripts[sc.Name] = true
+		if !strings.Contains(sc.Script, "def deploy(") {
+			bad("%s.script must define deploy()", p)
+		}
+	}
 	names := map[string]bool{}
 	for i, w := range s.Workloads {
 		p := fmt.Sprintf("workloads[%d]", i)
@@ -114,16 +132,34 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 		names[w.Name] = true
 
 		switch {
-		case !slices.Contains(workload.Kinds(), w.Kind):
-			bad("%s.kind %q is not registered (registered: %v)", p, w.Kind, workload.Kinds())
-		case w.Kind == "container" && (w.Image == "" || w.Port <= 0):
-			bad("%s: kind container needs image and port", p)
-		case w.Kind == "process" && len(w.Command) == 0:
-			bad("%s: kind process needs command", p)
+		case w.Script != "" && w.ScriptName != "":
+			bad("%s: set either script or script_name, not both", p)
+		case w.ScriptName != "" && !scripts[w.ScriptName]:
+			bad("%s.script_name %q is not in scripts", p, w.ScriptName)
+		case w.ScriptName == "" && !strings.Contains(w.Script, "def deploy("):
+			bad("%s.script must define deploy()", p)
 		}
-
-		if w.Version == "" {
-			bad("%s.version is empty", p)
+		for k := range w.Env {
+			switch {
+			case !envPattern.MatchString(k):
+				bad("%s.env key %q must match %s", p, k, envPattern)
+			case k == "PORT" || strings.HasPrefix(k, "GLEANER_"):
+				bad("%s.env key %q is set by gleaner", p, k)
+			}
+		}
+		for _, name := range w.Artifacts {
+			if !artifactName.MatchString(name) {
+				bad("%s.artifacts: %q must match %s", p, name, artifactName)
+			}
+		}
+		if w.DeployTimeoutSeconds < 10 || w.DeployTimeoutSeconds > 3600 {
+			bad("%s.deploy_timeout_seconds must be between 10 and 3600", p)
+		}
+		if w.Generation < 0 {
+			bad("%s.generation must not be negative", p)
+		}
+		if w.Port < 0 || w.Port > 65535 {
+			bad("%s.port must be between 0 and 65535", p)
 		}
 		if !strings.HasPrefix(w.HealthCheck.Path, "/") {
 			bad("%s.health_check.path must start with /", p)
@@ -260,17 +296,42 @@ func (m MachinePolicy) rejects(off cloud.Offering) string {
 /**
  * workloadSpec 把设置里的服务转成交给 agent 的 Spec。
  */
-func workloadSpec(w WorkloadSettings) workload.Spec {
-	return workload.Spec{
+func (b *Brain) workloadSpec(body SettingsBody, w WorkloadSettings) workload.Spec {
+	script := w.Script
+	for _, sc := range body.Scripts {
+		if w.ScriptName != "" && sc.Name == w.ScriptName {
+			script = sc.Script
+		}
+	}
+
+	artifacts := []workload.Artifact{}
+	for _, name := range w.Artifacts {
+		a := b.artifacts[name]
+		artifacts = append(artifacts, workload.Artifact{Name: name, SHA256: a.SHA256, Size: a.Size})
+	}
+
+	spec := workload.Spec{
 		Name:                  w.Name,
-		Kind:                  w.Kind,
-		Version:               w.Version,
-		Image:                 w.Image,
-		Command:               w.Command,
+		Script:                script,
+		Env:                   w.Env,
+		Artifacts:             artifacts,
 		Port:                  w.Port,
 		HealthPath:            w.HealthCheck.Path,
 		HealthIntervalSeconds: w.HealthCheck.IntervalSeconds,
+		DeployTimeoutSeconds:  w.DeployTimeoutSeconds,
 	}
+
+	// map 编码时按 key 排序, 同样的内容总是同一个哈希
+	raw, err := json.Marshal(struct {
+		Spec       workload.Spec
+		Generation int
+	}{spec, w.Generation})
+	if err != nil {
+		panic(fmt.Sprintf("brain: encode workload %s: %v", w.Name, err))
+	}
+	sum := sha256.Sum256(raw)
+	spec.Revision = hex.EncodeToString(sum[:])[:12]
+	return spec
 }
 
 /**

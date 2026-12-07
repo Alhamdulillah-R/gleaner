@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -49,6 +50,11 @@ type Brain struct {
 	binaries map[string]binaryFile
 	// 按 "地域/可用区/机型"
 	launchBackoff map[string]*launchBackoff
+	// 按服务名, 当前版本 deploy() 失败过就不再开机和重新部署
+	deployFailures map[string]*DeployFailure
+	// 上传的文件, 按文件名, 内容按 sha256 存在 artifactDir 下
+	artifacts   map[string]Artifact
+	artifactDir string
 	// 机型目录和 spot 价, 按 driver
 	markets map[string]*market
 	// gateway 报价, 按询价参数
@@ -68,6 +74,9 @@ type tracked struct {
 	terminating bool
 	// 上次释放失败, 下一轮按这个原因重试
 	terminateRetry string
+	// 正在原地换上的服务版本和开始的时间
+	redeployTo string
+	redeployAt time.Time
 }
 
 type gatewayState struct {
@@ -120,12 +129,23 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		managed:         map[string]*managedGateway{},
 		regionJobs:      map[string]*regionJob{},
 
-		launchBackoff: map[string]*launchBackoff{},
-		markets:       map[string]*market{},
-		quotes:        map[string]cachedQuote{},
+		launchBackoff:  map[string]*launchBackoff{},
+		deployFailures: map[string]*DeployFailure{},
+		markets:        map[string]*market{},
+		quotes:         map[string]cachedQuote{},
 	}
 
 	b.binaries, err = loadBinaries(cfg.Binaries)
+	if err != nil {
+		return nil, errors.Join(err, st.close())
+	}
+
+	b.artifacts = map[string]Artifact{}
+	b.artifactDir = cfg.ArtifactDir
+	if b.artifactDir == "" {
+		b.artifactDir = filepath.Join(filepath.Dir(cfg.Database), "artifacts")
+	}
+	err = b.loadArtifacts(ctx)
 	if err != nil {
 		return nil, errors.Join(err, st.close())
 	}

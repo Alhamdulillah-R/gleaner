@@ -13,12 +13,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/certs"
 	"github.com/Alhamdulillah-R/gleaner/wire"
+	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
 /**
@@ -45,6 +47,8 @@ type Config struct {
 	// 客户端入口的证书和私钥, 文件不在就生成一张自签的
 	CertFile string `json:"cert_file"`
 	KeyFile  string `json:"key_file"`
+	// 从 brain 拉来的上传文件的缓存目录, 不填就是证书旁边的 artifacts
+	ArtifactDir string `json:"artifact_dir"`
 }
 
 /**
@@ -107,6 +111,8 @@ type worker struct {
 	loose    int
 	// 上次心跳以来的请求统计
 	traffic wire.Traffic
+	// brain 要它换上的 Spec, 排空后在注册回复里交给 agent
+	pending *workload.Spec
 }
 
 /**
@@ -118,6 +124,8 @@ type Gateway struct {
 	client *http.Client
 	// 心跳用, 自签证书时按指纹校验
 	brainClient *http.Client
+	// 从 brain 拉上传文件用, 文件大, 不设总超时
+	artifactClient *http.Client
 
 	// 转发给 worker 用
 	upstream *http.Client
@@ -138,26 +146,35 @@ type Gateway struct {
 	// brain 下发的客户端 key 的 SHA-256, 第一次心跳成功前是 nil
 	clientKeys map[string]bool
 	certSHA256 string
+	// 正在从 brain 拉的上传文件, 按 sha256
+	fetching map[string]*sync.Mutex
 }
 
 func New(cfg *Config) *Gateway {
 	brainClient := &http.Client{Timeout: 5 * time.Second}
+	artifactClient := &http.Client{}
 	if cfg.BrainCertSHA256 != "" {
 		brainClient = certs.PinnedClient(strings.ToLower(cfg.BrainCertSHA256), 5*time.Second)
+		artifactClient = certs.PinnedClient(strings.ToLower(cfg.BrainCertSHA256), 0)
+	}
+	if cfg.ArtifactDir == "" {
+		cfg.ArtifactDir = filepath.Join(filepath.Dir(cfg.CertFile), "artifacts")
 	}
 
 	return &Gateway{
-		cfg:         cfg,
-		client:      &http.Client{Timeout: 5 * time.Second},
-		brainClient: brainClient,
-		upstream:    newUpstream(),
-		workers:     map[string]*worker{},
-		nonces:      map[string]string{},
-		finished:    map[string]bool{},
-		sessions:    map[sessionKey]*session{},
-		freed:       make(chan struct{}),
-		traffic:     map[string]wire.Traffic{},
-		rejected:    map[string]int{},
+		cfg:            cfg,
+		client:         &http.Client{Timeout: 5 * time.Second},
+		brainClient:    brainClient,
+		artifactClient: artifactClient,
+		fetching:       map[string]*sync.Mutex{},
+		upstream:       newUpstream(),
+		workers:        map[string]*worker{},
+		nonces:         map[string]string{},
+		finished:       map[string]bool{},
+		sessions:       map[sessionKey]*session{},
+		freed:          make(chan struct{}),
+		traffic:        map[string]wire.Traffic{},
+		rejected:       map[string]int{},
 	}
 }
 
@@ -185,6 +202,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/v1/register", g.handleRegister)
 	mux.HandleFunc("POST /agent/v1/reclaim", g.handleReclaim)
+	mux.HandleFunc("GET /agent/v1/artifacts/{sha256}", g.handleArtifact)
 
 	server := &http.Server{
 		Addr:              g.cfg.PrivateListen,
@@ -288,14 +306,45 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	wk.report.Workload = req.Workload
 	wk.report.Replica = req.Replica
-	wk.report.Version = req.Version
+	wk.report.Revision = req.Revision
 	wk.report.Addr = req.Addr
 	wk.report.Capacity = req.Capacity
 	wk.report.Load = req.Load
 	wk.interval = time.Duration(req.HealthIntervalSeconds) * time.Second
 	wk.url = "http://" + req.Addr + req.HealthPath
 
-	w.WriteHeader(http.StatusNoContent)
+	var resp wire.RegisterResponse
+
+	switch {
+	case req.DeployError != "":
+		wk.report.State = wire.WorkerFailed
+		wk.report.DeployError = req.DeployError
+		wk.pending = nil
+		wk.finishedAt = time.Now()
+		g.finished[req.InstanceID] = true
+		log.Printf("[Warning] gateway: %s failed to deploy %s revision %s", req.InstanceID, req.Workload, req.Revision)
+
+	case wk.report.State == wire.WorkerUpdating && wk.pending != nil && req.Revision == wk.pending.Revision:
+		wk.report.State = wire.WorkerRegistering
+		wk.report.ReadyAt = nil
+		wk.pending = nil
+		wk.failures = 0
+		wk.nextCheck = time.Now()
+		log.Printf("[Info] gateway: %s redeployed %s revision %s", req.InstanceID, req.Workload, req.Revision)
+
+	case wk.report.State == wire.WorkerUpdating && wk.pending != nil && wk.report.InFlight == 0:
+		resp.Deploy = wk.pending
+	}
+
+	writeJSON(w, resp)
+}
+
+func writeJSON(w http.ResponseWriter, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	err := json.NewEncoder(w).Encode(body)
+	if err != nil {
+		log.Printf("[Warning] gateway: write response: %v", err)
+	}
 }
 
 func (g *Gateway) handleReclaim(w http.ResponseWriter, r *http.Request) {
@@ -338,8 +387,23 @@ func (g *Gateway) handleReclaim(w http.ResponseWriter, r *http.Request) {
  */
 func (g *Gateway) drain(wk *worker) {
 	switch wk.report.State {
-	case wire.WorkerRegistering, wire.WorkerReady:
+	case wire.WorkerRegistering, wire.WorkerReady, wire.WorkerUpdating:
 		wk.report.State = wire.WorkerDraining
+		wk.pending = nil
+	}
+}
+
+/**
+ * redeploy 让 worker 停接新活, 在途的做完后在注册回复里把新 Spec 交给 agent, 调用方要持有 mu。
+ */
+func (g *Gateway) redeploy(wk *worker, spec workload.Spec) {
+	switch wk.report.State {
+	case wire.WorkerRegistering, wire.WorkerReady, wire.WorkerUpdating:
+		if wk.pending == nil || wk.pending.Revision != spec.Revision {
+			log.Printf("[Info] gateway: brain asked to redeploy %s with revision %s", wk.report.InstanceID, spec.Revision)
+		}
+		wk.report.State = wire.WorkerUpdating
+		wk.pending = &spec
 	}
 }
 
@@ -538,6 +602,13 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 		if ok {
 			log.Printf("[Info] gateway: brain asked to drain %s", id)
 			g.drain(wk)
+		}
+	}
+
+	for id, spec := range out.Redeploy {
+		wk, ok := g.workers[id]
+		if ok {
+			g.redeploy(wk, spec)
 		}
 	}
 }

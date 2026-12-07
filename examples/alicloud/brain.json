@@ -84,13 +84,27 @@
       "list_mode": "deny",
       "list": []
     },
+    "scripts": [
+      {
+        "name": "docker-image",
+        "script": "import os\nimport subprocess\n\n\ndef deploy():\n    \"\"\"\n    载入上传的镜像包并起容器, 容器名、镜像包、镜像和容器端口都从环境变量取, 多个服务共用\n    \"\"\"\n    name = os.environ[\"SERVICE\"]\n    archive = os.path.join(os.environ[\"GLEANER_ARTIFACTS\"], os.environ[\"IMAGE_FILE\"])\n    subprocess.run([\"docker\", \"load\", \"-i\", archive], check=True)\n    subprocess.run([\"docker\", \"rm\", \"-f\", name], check=False)\n\n    subprocess.run(\n        [\n            \"docker\", \"run\", \"-d\",\n            \"--name\", name,\n            \"--restart\", \"unless-stopped\",\n            \"-p\", os.environ[\"PORT\"] + \":\" + os.environ[\"CONTAINER_PORT\"],\n            \"-e\", \"MAX_SESSIONS=\" + os.environ[\"GLEANER_SLOTS\"],\n            os.environ[\"IMAGE\"],\n        ],\n        check=True\n    )\n    return True\n"
+      }
+    ],
     "workloads": [
       {
-        "name": "cpuhash",
-        "kind": "process",
-        "command": ["/usr/local/bin/cpuhash"],
-        "version": "1",
-        "port": 0,
+        "name": "myservice",
+        "script": "",
+        "script_name": "docker-image",
+        "env": {
+          "SERVICE": "myservice",
+          "IMAGE_FILE": "myservice.tar.gz",
+          "IMAGE": "myservice:latest",
+          "CONTAINER_PORT": "8080"
+        },
+        "artifacts": ["myservice.tar.gz"],
+        "deploy_timeout_seconds": 600,
+        "generation": 0,
+        "port": 18080,
         "health_check": {
           "path": "/healthz",
           "interval_seconds": 2
@@ -99,8 +113,7 @@
         "memory_gib_per_slot": 0.5,
         "target_concurrency": 2,
         "sla_p95_ms": 2000,
-        "replica_b_peak_share": 0.5,
-        "setup": "curl -fsS -o /usr/local/bin/cpuhash 'https://example.com/cpuhash' && chmod 755 /usr/local/bin/cpuhash"
+        "replica_b_peak_share": 0.5
       }
     ],
     "images": [

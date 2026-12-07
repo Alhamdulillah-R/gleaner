@@ -47,7 +47,8 @@ type RegisterRequest struct {
 	Token      string `json:"token"`
 	Workload   string `json:"workload"`
 	Replica    string `json:"replica"`
-	Version    string `json:"version"`
+	// 这台跑着的服务版本
+	Revision string `json:"revision"`
 	// 服务的内网地址 host:port
 	Addr                  string `json:"addr"`
 	HealthPath            string `json:"health_path"`
@@ -56,6 +57,15 @@ type RegisterRequest struct {
 	Capacity int `json:"capacity"`
 	// 整机负载, 没采到时为 nil
 	Load *MachineLoad `json:"load,omitempty"`
+	// deploy() 失败时的错误和脚本输出末尾, 带上它就不再接活
+	DeployError string `json:"deploy_error,omitempty"`
+}
+
+/**
+ * RegisterResponse 是 gateway 对注册的回复, 排空完要重新部署时带上新的 Spec。
+ */
+type RegisterResponse struct {
+	Deploy *workload.Spec `json:"deploy,omitempty"`
 }
 
 /**
@@ -174,6 +184,8 @@ const (
 	WorkerRegistering WorkerState = "registering"
 	WorkerReady       WorkerState = "ready"
 	WorkerDraining    WorkerState = "draining"
+	// 不接新活, 在途的做完后让 agent 重新部署
+	WorkerUpdating WorkerState = "updating"
 	// 排空完成, 可以释放
 	WorkerDrained WorkerState = "drained"
 	// 健康检查连续失败
@@ -184,16 +196,18 @@ const (
  * WorkerReport 是 gateway 心跳里一台 worker 的状态。
  */
 type WorkerReport struct {
-	InstanceID   string      `json:"instance_id"`
-	Workload     string      `json:"workload"`
-	Replica      string      `json:"replica"`
-	Version      string      `json:"version"`
-	State        WorkerState `json:"state"`
-	Addr         string      `json:"addr"`
-	Capacity     int         `json:"capacity"`
-	InFlight     int         `json:"in_flight"`
-	RegisteredAt time.Time   `json:"registered_at"`
-	ReadyAt      *time.Time  `json:"ready_at,omitempty"`
+	InstanceID string      `json:"instance_id"`
+	Workload   string      `json:"workload"`
+	Replica    string      `json:"replica"`
+	Revision   string      `json:"revision"`
+	State      WorkerState `json:"state"`
+	// deploy() 失败时的错误和脚本输出末尾
+	DeployError  string     `json:"deploy_error,omitempty"`
+	Addr         string     `json:"addr"`
+	Capacity     int        `json:"capacity"`
+	InFlight     int        `json:"in_flight"`
+	RegisteredAt time.Time  `json:"registered_at"`
+	ReadyAt      *time.Time `json:"ready_at,omitempty"`
 	// 收到回收通知的时间
 	ReclaimNoticeAt *time.Time `json:"reclaim_notice_at,omitempty"`
 	// 通知里说的回收时间点
@@ -263,6 +277,8 @@ type HeartbeatResponse struct {
 	Drain []string `json:"drain"`
 	// 允许调数据面的客户端 key 的 SHA-256
 	ClientKeys []string `json:"client_keys"`
+	// 要原地重新部署的实例和新的 Spec
+	Redeploy map[string]workload.Spec `json:"redeploy,omitempty"`
 }
 
 /**

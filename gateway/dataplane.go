@@ -190,7 +190,7 @@ func (g *Gateway) acquire(ctx context.Context, workload, affinity string) (picke
 			s, ok := g.sessions[k]
 			if ok {
 				wk := g.workers[s.worker]
-				if wk == nil || (wk.report.State != wire.WorkerReady && wk.report.State != wire.WorkerDraining) {
+				if wk == nil || (wk.report.State != wire.WorkerReady && wk.report.State != wire.WorkerDraining && wk.report.State != wire.WorkerUpdating) {
 					g.dropSession(k, s)
 					g.mu.Unlock()
 					return picked{}, nil, status.Errorf(codes.FailedPrecondition, "worker %s that held affinity %s is gone", s.worker, affinity)

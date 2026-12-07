@@ -1,7 +1,6 @@
 package brain
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -124,29 +123,16 @@ func (b *Brain) job(rk string) *regionJob {
 }
 
 /**
- * imageRecipe 生成做镜像的 setup 脚本, 版本号是脚本的哈希, 服务的 setup 或 gleaner 变了版本就变。
+ * imageRecipe 生成做镜像的 setup 脚本, 装 gleaner 和 docker, 版本号是脚本的哈希, gleaner 变了版本就变。
  */
-func (b *Brain) imageRecipe(s SettingsBody, driver string) (version string, script string, err error) {
+func (b *Brain) imageRecipe(driver string) (version string, script string, err error) {
 	install, err := b.nodeInstallScript(driver)
 	if err != nil {
 		return "", "", err
 	}
 
-	sb := strings.Builder{}
-	sb.WriteString(install)
-
-	workloads := slices.Clone(s.Workloads)
-	slices.SortFunc(workloads, func(x, y WorkloadSettings) int {
-		return cmp.Compare(x.Name, y.Name)
-	})
-	for _, w := range workloads {
-		if w.Setup == "" {
-			continue
-		}
-		fmt.Fprintf(&sb, "\n# workload %s\n(\n%s\n)\n", w.Name, strings.TrimSpace(w.Setup))
-	}
-
-	script = sb.String()
+	// 服务的 deploy() 常用 docker 拉镜像, 预装好省得每次开机再装
+	script = install + "\napt-get update -q\napt-get install -y -q docker.io\nsystemctl enable docker\n"
 	sum := sha256.Sum256([]byte(script))
 	return hex.EncodeToString(sum[:])[:12], script, nil
 }
@@ -222,7 +208,7 @@ func (b *Brain) regionReady(r RegionSettings, j *regionJob) bool {
 		return false
 	}
 
-	recipe, _, err := b.imageRecipe(b.settings.SettingsBody, r.Driver)
+	recipe, _, err := b.imageRecipe(r.Driver)
 	if err != nil {
 		// 配置缺东西时不反复起任务, 由任务本身报告一次
 		return j.lastError != ""
@@ -333,7 +319,7 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 	}
 
 	b.mu.Lock()
-	recipe, script, recipeErr := b.imageRecipe(b.settings.SettingsBody, r.Driver)
+	recipe, script, recipeErr := b.imageRecipe(r.Driver)
 	img, haveImage := imageSettings(b.settings, r.Driver, r.Region)
 	force := j.forceImage
 	b.mu.Unlock()
@@ -984,7 +970,7 @@ func (b *Brain) regionViews() []RegionStatus {
 		if ok {
 			v.Image = &RegionImage{ImageID: img.ImageID, Version: img.Version}
 			if r.Gateway.Mode == "managed" {
-				recipe, _, err := b.imageRecipe(b.settings.SettingsBody, r.Driver)
+				recipe, _, err := b.imageRecipe(r.Driver)
 				v.Image.Current = err == nil && recipe == recipeOf(img.Version)
 			} else {
 				v.Image.Current = true

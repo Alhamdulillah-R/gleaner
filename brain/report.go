@@ -381,12 +381,28 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 
 	views := []WorkloadStatus{}
 	for _, w := range b.settings.Workloads {
+		rev := b.workloadSpec(b.settings.SettingsBody, w).Revision
 		view := WorkloadStatus{
 			Name:              w.Name,
-			Version:           w.Version,
+			Revision:          rev,
 			TargetConcurrency: w.TargetConcurrency,
 			SLAP95Ms:          w.SLAP95Ms,
 			Replicas:          []ReplicaStatus{},
+		}
+
+		failure := b.deployFailures[w.Name]
+		if failure != nil && failure.Revision == rev {
+			copied := *failure
+			view.DeployFailure = &copied
+		}
+		for _, t := range b.instances {
+			if t.Workload != w.Name || t.State == StateDraining || t.terminating {
+				continue
+			}
+			view.Instances++
+			if t.Revision == rev {
+				view.UpToDateInstances++
+			}
 		}
 
 		for _, replica := range []string{"A", "B"} {

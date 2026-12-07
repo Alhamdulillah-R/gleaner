@@ -53,12 +53,16 @@
       "list_mode": "deny",
       "list": []
     },
+    "scripts": [],
     "workloads": [
       {
         "name": "cpuhash",
-        "kind": "process",
-        "command": ["./bin/cpuhash"],
-        "version": "1",
+        "script": "import os\nimport signal\nimport subprocess\nimport time\n\n\ndef deploy():\n    \"\"\"\n    在本机起 cpuhash, 重新部署时先停掉上一个\n    \"\"\"\n    pid_file = os.path.join(os.environ[\"GLEANER_DIR\"], \"cpuhash.pid\")\n    if os.path.exists(pid_file):\n        with open(pid_file) as f:\n            old = int(f.read())\n        try:\n            os.kill(old, signal.SIGTERM)\n        except OSError:\n            # 上一个已经退出了\n            pass\n        time.sleep(1)\n\n    proc = subprocess.Popen([os.path.abspath(\"bin/cpuhash\")])\n    with open(pid_file, \"w\") as f:\n        f.write(str(proc.pid))\n    return True\n",
+        "script_name": "",
+        "env": {},
+        "artifacts": [],
+        "deploy_timeout_seconds": 60,
+        "generation": 0,
         "port": 0,
         "health_check": {
           "path": "/healthz",

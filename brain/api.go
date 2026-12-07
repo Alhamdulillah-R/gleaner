@@ -36,6 +36,10 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("POST /instances/{id}/drain", b.handleDrainInstance)
 	api.HandleFunc("POST /instances/{id}/terminate", b.handleTerminateInstance)
 	api.HandleFunc("GET /workloads", b.handleListWorkloads)
+	api.HandleFunc("POST /workloads/{name}/redeploy", b.handleRedeploy)
+	api.HandleFunc("GET /artifacts", b.handleListArtifacts)
+	api.HandleFunc("PUT /artifacts/{name}", b.handlePutArtifact)
+	api.HandleFunc("DELETE /artifacts/{name}", b.handleDeleteArtifact)
 	api.HandleFunc("GET /placement/candidates", b.handleListCandidates)
 	api.HandleFunc("GET /placement/plan", b.handleGetPlan)
 	api.HandleFunc("POST /placement/preview", b.handlePreviewPlan)
@@ -70,6 +74,7 @@ func (b *Brain) routes() http.Handler {
 	root.HandleFunc("POST /internal/v1/heartbeat", b.handleHeartbeat)
 	root.HandleFunc("POST /internal/v1/gateways/enroll", b.handleEnroll)
 	root.HandleFunc("GET /internal/v1/binaries/{os}/{arch}", b.handleBinary)
+	root.HandleFunc("GET /internal/v1/artifacts/{sha256}", b.handleArtifactBlob)
 	return root
 }
 
@@ -359,6 +364,34 @@ func (b *Brain) handleTerminateInstance(w http.ResponseWriter, r *http.Request) 
 
 func (b *Brain) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": b.workloadViews()})
+}
+
+/**
+ * handleRedeploy 把服务的 generation 加一, 所有 worker 一台一台重新跑 deploy()。
+ */
+func (b *Brain) handleRedeploy(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	body := b.settings.SettingsBody
+	body.Workloads = slices.Clone(body.Workloads)
+	i := slices.IndexFunc(body.Workloads, func(ws WorkloadSettings) bool {
+		return ws.Name == name
+	})
+	if i < 0 {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("no workload named %s", name))
+		return
+	}
+	body.Workloads[i].Generation++
+
+	saved, err := b.commitSettings(r.Context(), body, "redeploy")
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func (b *Brain) handleListCandidates(w http.ResponseWriter, r *http.Request) {
@@ -761,6 +794,15 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "version_conflict", fmt.Sprintf("settings are at version %d, not %d", b.settings.Version, next.Version))
 		return
 	}
+	for _, ws := range next.Workloads {
+		for _, name := range ws.Artifacts {
+			_, ok := b.artifacts[name]
+			if !ok {
+				writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("workload %s uses artifact %s, which has not been uploaded", ws.Name, name))
+				return
+			}
+		}
+	}
 
 	saved, err := b.commitSettings(r.Context(), next.SettingsBody, "admin")
 	if err != nil {
@@ -797,24 +839,24 @@ func (b *Brain) commitSettings(ctx context.Context, body SettingsBody, changedBy
 		Data:    mustJSON(map[string]any{"version": next.Version, "changes": changes}),
 	})
 
-	if versionsChanged(prev.SettingsBody, next.SettingsBody) {
+	if b.versionsChanged(prev.SettingsBody, next.SettingsBody) {
 		b.rollout = true
 		b.emit(Event{
 			Type:    "rollout.started",
-			Message: fmt.Sprintf("Settings version %d changes a workload or image version, replacing outdated instances.", next.Version),
+			Message: fmt.Sprintf("Settings version %d changes a workload or image version, updating outdated instances.", next.Version),
 		})
 	}
 	return next, nil
 }
 
 /**
- * versionsChanged 判断服务版本或镜像版本有没有变。
+ * versionsChanged 判断服务版本或镜像版本有没有变, 调用方要持有 mu。
  */
-func versionsChanged(prev, next SettingsBody) bool {
+func (b *Brain) versionsChanged(prev, next SettingsBody) bool {
 	versions := func(s SettingsBody) map[string]string {
 		m := map[string]string{}
 		for _, w := range s.Workloads {
-			m["w/"+w.Name] = w.Version
+			m["w/"+w.Name] = b.workloadSpec(s, w).Revision
 		}
 		for _, img := range s.Images {
 			m["i/"+optimizer.RegionKey(img.Driver, img.Region)] = img.Version

@@ -163,18 +163,18 @@ func (b *Brain) adopt(ctx context.Context, driver string, ci cloud.Instance) {
 
 	t := &tracked{
 		Instance: Instance{
-			ID:              ci.ID,
-			Driver:          driver,
-			Region:          ci.Region,
-			Zone:            ci.Zone,
-			InstanceType:    ci.InstanceType,
-			State:           StateRegistering,
-			Workload:        ci.Tags["gleaner-workload"],
-			Replica:         ci.Tags["gleaner-replica"],
-			WorkloadVersion: ci.Tags["gleaner-version"],
-			ImageVersion:    ci.Tags["gleaner-image"],
-			PrivateIP:       ci.PrivateIP,
-			LaunchedAt:      ci.LaunchedAt.UTC(),
+			ID:           ci.ID,
+			Driver:       driver,
+			Region:       ci.Region,
+			Zone:         ci.Zone,
+			InstanceType: ci.InstanceType,
+			State:        StateRegistering,
+			Workload:     ci.Tags["gleaner-workload"],
+			Replica:      ci.Tags["gleaner-replica"],
+			Revision:     ci.Tags["gleaner-revision"],
+			ImageVersion: ci.Tags["gleaner-image"],
+			PrivateIP:    ci.PrivateIP,
+			LaunchedAt:   ci.LaunchedAt.UTC(),
 		},
 	}
 
@@ -277,6 +277,35 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		})
 	}
 
+	// 服务设置变了, 上一版的失败就不算数了
+	for name, failure := range b.deployFailures {
+		w, ok := workloadSettings(s, name)
+		if ok && b.workloadSpec(s.SettingsBody, w).Revision == failure.Revision {
+			continue
+		}
+		delete(b.deployFailures, name)
+		b.clearAlert("deploy:" + name)
+	}
+
+	// 重新部署后迟迟没回来接活的算失败
+	for _, t := range b.instances {
+		if t.redeployTo == "" || t.terminating {
+			continue
+		}
+		w, ok := workloadSettings(s, t.Workload)
+		if !ok {
+			continue
+		}
+		limit := time.Duration(w.DeployTimeoutSeconds)*time.Second + timeout
+		if now.Sub(t.redeployAt) <= limit {
+			continue
+		}
+
+		b.failDeploy(t, t.redeployTo, fmt.Sprintf("Instance did not take work again within %s after the redeploy started.", limit))
+		t.terminating = true
+		terminates = append(terminates, terminateAction{id: t.ID, driver: t.Driver, reason: "deploy_failed"})
+	}
+
 	planned := map[groupKey]bool{}
 	for _, item := range plan.Items {
 		planned[groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}] = true
@@ -294,8 +323,8 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		k := groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}
 		active[k] = append(active[k], t)
 
-		// 等着被换掉的不占地域名额, 不然换机型或换版本时新机器开不出来, 旧机器又要等新机器 ready 才撤
-		if planned[k] && b.upToDate(s, t) {
+		// 等着被换掉的不占地域名额, 不然换机型或换镜像时新机器开不出来, 旧机器又要等新机器 ready 才撤
+		if planned[k] && b.imageCurrent(s, t) {
 			regionCount[optimizer.RegionKey(t.Driver, t.Region)]++
 		}
 	}
@@ -361,6 +390,13 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		if !ok {
 			return
 		}
+		spec := b.workloadSpec(s.SettingsBody, w)
+
+		// 当前版本 deploy() 失败过, 再开也是失败
+		failure := b.deployFailures[w.Name]
+		if failure != nil && failure.Revision == spec.Revision {
+			return
+		}
 		img, _ := imageSettings(s, item.Driver, item.Region)
 
 		launches = append(launches, launchAction{
@@ -368,7 +404,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			offering:     off,
 			gateway:      gw.PrivateAddr,
 			gatewayID:    gw.ID,
-			spec:         workloadSpec(w),
+			spec:         spec,
 			imageID:      img.ImageID,
 			imageVersion: img.Version,
 			maxPrice:     maxPrice,
@@ -389,7 +425,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 
 		var fresh, freshReady, outdated []*tracked
 		for _, t := range active[k] {
-			if !b.upToDate(s, t) {
+			if !b.imageCurrent(s, t) {
 				outdated = append(outdated, t)
 				continue
 			}
@@ -419,12 +455,14 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			}
 		}
 
-		// 新版 ready 够数了才撤旧版
+		// 新镜像 ready 够数了才撤旧镜像的
 		if len(freshReady) >= item.Count {
 			for _, t := range outdated {
 				b.retire(t, "rollout", &terminates)
 			}
 		}
+
+		b.pickRedeploy(s, item.Workload, fresh, now)
 	}
 
 	// 不在方案里的组: 服务不要了直接撤, 方案排不出来时保留, 新方案到位后再撤
@@ -468,7 +506,8 @@ func rank(t *tracked) int {
  * retire 撤掉一台: ready 的先排空, 其余直接释放, 调用方要持有 mu。
  */
 func (b *Brain) retire(t *tracked, reason string, terminates *[]terminateAction) {
-	if t.State == StateReady && t.GatewayID != "" {
+	t.redeployTo = ""
+	if (t.State == StateReady || t.State == StateUpdating) && t.GatewayID != "" {
 		t.drainRequested = true
 		t.drainReason = reason
 		return
@@ -554,7 +593,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			"gleaner":          b.cfg.Name,
 			"gleaner-workload": a.item.Workload,
 			"gleaner-replica":  a.item.Replica,
-			"gleaner-version":  a.spec.Version,
+			"gleaner-revision": a.spec.Revision,
 			"gleaner-image":    a.imageVersion,
 		},
 	}
@@ -607,23 +646,23 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 
 	t := &tracked{
 		Instance: Instance{
-			ID:              ci.ID,
-			Driver:          a.item.Driver,
-			Region:          a.item.Region,
-			Zone:            ci.Zone,
-			InstanceType:    a.item.InstanceType,
-			CPU:             a.offering.CPU,
-			MemoryGiB:       a.offering.MemoryGiB,
-			Arch:            a.offering.Arch,
-			State:           state,
-			PricePerHour:    a.offering.PricePerHour,
-			Currency:        a.offering.Currency,
-			Workload:        a.item.Workload,
-			Replica:         a.item.Replica,
-			WorkloadVersion: a.spec.Version,
-			ImageVersion:    a.imageVersion,
-			PrivateIP:       ci.PrivateIP,
-			LaunchedAt:      launchedAt,
+			ID:           ci.ID,
+			Driver:       a.item.Driver,
+			Region:       a.item.Region,
+			Zone:         ci.Zone,
+			InstanceType: a.item.InstanceType,
+			CPU:          a.offering.CPU,
+			MemoryGiB:    a.offering.MemoryGiB,
+			Arch:         a.offering.Arch,
+			State:        state,
+			PricePerHour: a.offering.PricePerHour,
+			Currency:     a.offering.Currency,
+			Workload:     a.item.Workload,
+			Replica:      a.item.Replica,
+			Revision:     a.spec.Revision,
+			ImageVersion: a.imageVersion,
+			PrivateIP:    ci.PrivateIP,
+			LaunchedAt:   launchedAt,
 		},
 	}
 	b.instances[t.ID] = t
@@ -690,13 +729,100 @@ func (b *Brain) finishRollout() {
 	})
 }
 
+/**
+ * upToDate 判断实例的镜像和服务版本是不是都是当前的。
+ */
 func (b *Brain) upToDate(s Settings, t *tracked) bool {
 	w, ok := workloadSettings(s, t.Workload)
 	if !ok {
 		return false
 	}
+	return b.imageCurrent(s, t) && t.Revision == b.workloadSpec(s.SettingsBody, w).Revision
+}
+
+/**
+ * imageCurrent 判断实例是不是用当前镜像开的, 镜像旧了要换机器, 服务旧了原地重新部署就行。
+ */
+func (b *Brain) imageCurrent(s Settings, t *tracked) bool {
 	img, _ := imageSettings(s, t.Driver, t.Region)
-	return t.WorkloadVersion == w.Version && t.ImageVersion == img.Version
+	return t.ImageVersion == img.Version
+}
+
+/**
+ * pickRedeploy 在一组实例里挑一台跑旧版服务的原地重新部署, 同组一次只换一台, 调用方要持有 mu。
+ */
+func (b *Brain) pickRedeploy(s Settings, name string, group []*tracked, now time.Time) {
+	w, ok := workloadSettings(s, name)
+	if !ok {
+		return
+	}
+	rev := b.workloadSpec(s.SettingsBody, w).Revision
+
+	failure := b.deployFailures[name]
+	if failure != nil && failure.Revision == rev {
+		return
+	}
+
+	for _, t := range group {
+		if t.redeployTo == "" {
+			continue
+		}
+		// 换到一半设置又变了, 直接换成最新的
+		if t.redeployTo != rev {
+			t.redeployTo = rev
+			t.redeployAt = now
+		}
+		return
+	}
+
+	for _, t := range group {
+		if t.State != StateReady || t.Revision == rev {
+			continue
+		}
+
+		t.redeployTo = rev
+		t.redeployAt = now
+		b.emit(Event{
+			Type:       "instance.redeploying",
+			Region:     t.Region,
+			Workload:   t.Workload,
+			InstanceID: t.ID,
+			Message:    fmt.Sprintf("Redeploying %s revision %s on instance %s.", name, rev, t.ID),
+			Data:       mustJSON(map[string]string{"from_revision": t.Revision, "to_revision": rev}),
+		})
+		return
+	}
+}
+
+/**
+ * failDeploy 记下一次 deploy() 失败: 这个版本不再开机和重新部署, 调用方要持有 mu。
+ */
+func (b *Brain) failDeploy(t *tracked, revision, message string) {
+	t.redeployTo = ""
+
+	failure := &DeployFailure{
+		Revision:   revision,
+		InstanceID: t.ID,
+		At:         time.Now().UTC(),
+		Error:      message,
+	}
+	b.deployFailures[t.Workload] = failure
+
+	b.raiseAlert(Alert{
+		ID:       "deploy:" + t.Workload,
+		Severity: "critical",
+		Kind:     "deploy_failed",
+		Message:  fmt.Sprintf("Deploying %s revision %s failed on %s. Rollout stopped, fix the workload settings or redeploy.", t.Workload, revision, t.ID),
+	})
+	b.emit(Event{
+		Type:       "deploy.failed",
+		Severity:   "critical",
+		Region:     t.Region,
+		Workload:   t.Workload,
+		InstanceID: t.ID,
+		Message:    fmt.Sprintf("Deploying %s revision %s failed on instance %s.", t.Workload, revision, t.ID),
+		Data:       mustJSON(failure),
+	})
 }
 
 /**

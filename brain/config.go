@@ -27,6 +27,8 @@ type Config struct {
 	CORSOrigins   []string `json:"cors_origins"`
 	// SQLite 文件路径
 	Database string `json:"database"`
+	// 上传文件存放的目录, 不填就是数据库旁边的 artifacts
+	ArtifactDir string `json:"artifact_dir"`
 	// 每个 driver 自己的配置 JSON
 	Drivers map[string]json.RawMessage `json:"drivers"`
 	// 第一次启动时写入的设置, 之后以数据库里的为准

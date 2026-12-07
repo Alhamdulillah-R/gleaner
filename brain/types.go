@@ -15,35 +15,38 @@ const (
 	StateLaunching   InstanceState = "launching"
 	StateRegistering InstanceState = "registering"
 	StateReady       InstanceState = "ready"
-	StateDraining    InstanceState = "draining"
-	StateTerminated  InstanceState = "terminated"
+	// 原地重新部署服务, 不接新活
+	StateUpdating   InstanceState = "updating"
+	StateDraining   InstanceState = "draining"
+	StateTerminated InstanceState = "terminated"
 )
 
 type Instance struct {
-	ID                string        `json:"id"`
-	Driver            string        `json:"driver"`
-	Region            string        `json:"region"`
-	Zone              string        `json:"zone"`
-	InstanceType      string        `json:"instance_type"`
-	CPU               int           `json:"cpu"`
-	MemoryGiB         float64       `json:"memory_gib"`
-	Arch              string        `json:"arch"`
-	State             InstanceState `json:"state"`
-	PricePerHour      float64       `json:"price_per_hour"`
-	Currency          string        `json:"currency"`
-	GatewayID         string        `json:"gateway_id,omitempty"`
-	Workload          string        `json:"workload,omitempty"`
-	Replica           string        `json:"replica,omitempty"`
-	WorkloadVersion   string        `json:"workload_version,omitempty"`
-	ImageVersion      string        `json:"image_version,omitempty"`
-	PrivateIP         string        `json:"private_ip,omitempty"`
-	LaunchedAt        time.Time     `json:"launched_at"`
-	ReadyAt           *time.Time    `json:"ready_at,omitempty"`
-	ReclaimNoticeAt   *time.Time    `json:"reclaim_notice_at,omitempty"`
-	TerminatedAt      *time.Time    `json:"terminated_at,omitempty"`
-	TerminationReason string        `json:"termination_reason,omitempty"`
-	ThroughputPerS    *float64      `json:"throughput_per_s"`
-	P95Ms             *float64      `json:"p95_ms"`
+	ID           string        `json:"id"`
+	Driver       string        `json:"driver"`
+	Region       string        `json:"region"`
+	Zone         string        `json:"zone"`
+	InstanceType string        `json:"instance_type"`
+	CPU          int           `json:"cpu"`
+	MemoryGiB    float64       `json:"memory_gib"`
+	Arch         string        `json:"arch"`
+	State        InstanceState `json:"state"`
+	PricePerHour float64       `json:"price_per_hour"`
+	Currency     string        `json:"currency"`
+	GatewayID    string        `json:"gateway_id,omitempty"`
+	Workload     string        `json:"workload,omitempty"`
+	Replica      string        `json:"replica,omitempty"`
+	// 这台跑着的服务版本
+	Revision          string     `json:"revision,omitempty"`
+	ImageVersion      string     `json:"image_version,omitempty"`
+	PrivateIP         string     `json:"private_ip,omitempty"`
+	LaunchedAt        time.Time  `json:"launched_at"`
+	ReadyAt           *time.Time `json:"ready_at,omitempty"`
+	ReclaimNoticeAt   *time.Time `json:"reclaim_notice_at,omitempty"`
+	TerminatedAt      *time.Time `json:"terminated_at,omitempty"`
+	TerminationReason string     `json:"termination_reason,omitempty"`
+	ThroughputPerS    *float64   `json:"throughput_per_s"`
+	P95Ms             *float64   `json:"p95_ms"`
 	// gateway 上这台占着的 slot 数
 	InFlight int `json:"in_flight"`
 	// agent 报的整机负载
@@ -70,6 +73,7 @@ type GatewayWorkers struct {
 	Ready       int `json:"ready"`
 	Draining    int `json:"draining"`
 	Registering int `json:"registering"`
+	Updating    int `json:"updating"`
 }
 
 type Alert struct {
@@ -112,14 +116,41 @@ type OverviewWorkload struct {
 }
 
 type WorkloadStatus struct {
-	Name               string          `json:"name"`
-	Version            string          `json:"version"`
+	Name string `json:"name"`
+	// 设置里当前的服务版本
+	Revision string `json:"revision"`
+	// 不算排空中的实例, 和其中已经跑着当前版本的
+	Instances         int `json:"instances"`
+	UpToDateInstances int `json:"up_to_date_instances"`
+	// 当前版本部署失败后停下的那次, 没有时为 nil
+	DeployFailure      *DeployFailure  `json:"deploy_failure"`
 	TargetConcurrency  int             `json:"target_concurrency"`
 	CurrentConcurrency int             `json:"current_concurrency"`
 	SLAP95Ms           int             `json:"sla_p95_ms"`
 	P95Ms              *float64        `json:"p95_ms"`
 	ThroughputPerS     *float64        `json:"throughput_per_s"`
 	Replicas           []ReplicaStatus `json:"replicas"`
+}
+
+/**
+ * Artifact 是上传给 brain 的一个文件, 比如服务的 tar.gz 或 docker save 出来的镜像。
+ */
+type Artifact struct {
+	Name       string    `json:"name"`
+	SHA256     string    `json:"sha256"`
+	Size       int64     `json:"size"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+/**
+ * DeployFailure 是一次 deploy() 失败, 同一版本不再开机和重新部署, 直到服务设置变了。
+ */
+type DeployFailure struct {
+	Revision   string    `json:"revision"`
+	InstanceID string    `json:"instance_id"`
+	At         time.Time `json:"at"`
+	// 错误和脚本输出的末尾
+	Error string `json:"error"`
 }
 
 type ReplicaStatus struct {
@@ -237,10 +268,12 @@ type Settings struct {
 }
 
 type SettingsBody struct {
-	Regions   []RegionSettings   `json:"regions"`
-	Budget    BudgetSettings     `json:"budget"`
-	Placement PlacementSettings  `json:"placement"`
-	Machines  MachinePolicy      `json:"machines"`
+	Regions   []RegionSettings  `json:"regions"`
+	Budget    BudgetSettings    `json:"budget"`
+	Placement PlacementSettings `json:"placement"`
+	Machines  MachinePolicy     `json:"machines"`
+	// 多个服务共用的 deploy 脚本, 服务用 script_name 引用, 各自的差别放环境变量里
+	Scripts   []SharedScript     `json:"scripts"`
 	Workloads []WorkloadSettings `json:"workloads"`
 	Images    []ImageSettings    `json:"images"`
 	Gateway   GatewaySettings    `json:"gateway"`
@@ -299,12 +332,26 @@ type MachinePolicy struct {
 	List []string `json:"list"`
 }
 
+type SharedScript struct {
+	Name string `json:"name"`
+	// 定义了 deploy() 的 Python 脚本
+	Script string `json:"script"`
+}
+
 type WorkloadSettings struct {
-	Name        string      `json:"name"`
-	Kind        string      `json:"kind"`
-	Image       string      `json:"image,omitempty"`
-	Command     []string    `json:"command,omitempty"`
-	Version     string      `json:"version"`
+	Name string `json:"name"`
+	// 定义了 deploy() 的 Python 脚本, worker 开机和重新部署时以 root 跑, 和 script_name 二选一
+	Script string `json:"script"`
+	// 引用 scripts 里的共用脚本
+	ScriptName string `json:"script_name"`
+	// 交给脚本的环境变量
+	Env map[string]string `json:"env"`
+	// 用到的上传文件名, deploy() 之前下到 $GLEANER_ARTIFACTS 下
+	Artifacts            []string `json:"artifacts"`
+	DeployTimeoutSeconds int      `json:"deploy_timeout_seconds"`
+	// 每点一次重新部署加一, 脚本和环境变量都没变时也会重新跑一遍 deploy()
+	Generation int `json:"generation"`
+	// 服务监听的端口, 0 表示由 agent 挑一个空闲端口
 	Port        int         `json:"port"`
 	HealthCheck HealthCheck `json:"health_check"`
 	// 每个并发槽位 (线程) 占多少核和内存, 每台机器扣掉一个系统核和 placement.reserved_memory_gib 后按这两个数装
@@ -313,8 +360,6 @@ type WorkloadSettings struct {
 	TargetConcurrency int     `json:"target_concurrency"`
 	SLAP95Ms          int     `json:"sla_p95_ms"`
 	ReplicaBPeakShare float64 `json:"replica_b_peak_share"`
-	// 做镜像时以 root 跑的 shell, 装这个服务要的东西
-	Setup string `json:"setup,omitempty"`
 }
 
 type HealthCheck struct {

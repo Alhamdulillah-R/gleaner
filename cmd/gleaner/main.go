@@ -23,8 +23,6 @@ import (
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/local"
 	_ "github.com/Alhamdulillah-R/gleaner/optimizer/cost"
-	_ "github.com/Alhamdulillah-R/gleaner/workload/container"
-	_ "github.com/Alhamdulillah-R/gleaner/workload/process"
 )
 
 func main() {

@@ -30,6 +30,8 @@ tags:
     description: Spot workers and manual actions on them.
   - name: workloads
     description: Live status of the services Gleaner keeps running.
+  - name: artifacts
+    description: Files uploaded for workloads, such as service archives and image tarballs.
   - name: placement
     description: Optimizer input, current plan and what-if previews.
   - name: events
@@ -196,6 +198,87 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/WorkloadStatus" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /workloads/{name}/redeploy:
+    post:
+      tags: [workloads]
+      summary: Run deploy() again on every worker of a workload
+      description: |
+        Adds one to the workload's `generation` and saves the settings as a new version. Its
+        revision changes, so the workers redeploy in place one at a time, even when the script,
+        environment and artifacts are unchanged. Use it after pushing a new image under the same tag.
+      operationId: redeployWorkload
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The saved settings.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /artifacts:
+    get:
+      tags: [artifacts]
+      summary: Files uploaded for workloads
+      operationId: listArtifacts
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Artifact" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /artifacts/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }
+    put:
+      tags: [artifacts]
+      summary: Upload a file, replacing one with the same name
+      description: |
+        The body is the raw file, up to 8 GiB: a tar.gz of the service, a `docker save` image,
+        anything the workload's deploy() knows how to use. Workers download it through their
+        gateway, which fetches it from the brain once. Replacing a file that workloads use changes
+        their revision, and their workers redeploy in place one at a time.
+      operationId: putArtifact
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Artifact" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [artifacts]
+      summary: Delete a file
+      description: Refused with 409 `in_use` while a workload lists it in `artifacts`.
+      operationId: deleteArtifact
+      responses:
+        "204": { description: Deleted. }
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
@@ -933,7 +1016,7 @@ components:
         severity: { type: string, enum: [warning, critical] }
         kind:
           type: string
-          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance, instance_type_unavailable]
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance, instance_type_unavailable, deploy_failed]
         message: { type: string }
         since: { type: string, format: date-time }
         gateway_id: { type: [string, "null"] }
@@ -960,11 +1043,12 @@ components:
         in_flight: { type: integer }
         workers:
           type: object
-          required: [ready, draining, registering]
+          required: [ready, draining, registering, updating]
           properties:
             ready: { type: integer }
             draining: { type: integer }
             registering: { type: integer }
+            updating: { type: integer }
         cert_sha256:
           type: string
           description: SHA-256 of the certificate on the client endpoint at `public_addr`. Clients pin it; empty until the first heartbeat.
@@ -975,9 +1059,10 @@ components:
         launching: requested from the cloud, not booted yet.
         registering: booted, not yet registered and healthy at its gateway.
         ready: taking work.
+        updating: no new work; once in-flight work is done it runs the workload's deploy() again with the current revision, then takes work again.
         draining: no new work, finishing in-flight work.
         terminated: released.
-      enum: [launching, registering, ready, draining, terminated]
+      enum: [launching, registering, ready, updating, draining, terminated]
 
     Instance:
       type: object
@@ -997,7 +1082,9 @@ components:
         gateway_id: { type: [string, "null"] }
         workload: { type: [string, "null"] }
         replica: { type: [string, "null"], enum: [A, B, null] }
-        workload_version: { type: [string, "null"] }
+        revision:
+          type: [string, "null"]
+          description: Workload revision the worker runs; compare with WorkloadStatus.revision.
         image_version: { type: [string, "null"] }
         private_ip: { type: [string, "null"] }
         launched_at: { type: string, format: date-time }
@@ -1009,14 +1096,15 @@ components:
           description: |
             reclaimed: the cloud reclaimed it, or it was released early after draining on a reclaim notice.
             scaled_down: no longer needed by the plan.
-            rollout: replaced by an instance on the current version.
+            rollout: replaced by an instance on the current image.
+            deploy_failed: deploy() failed or returned something other than True, or the worker did not take work again after a redeploy.
             drained: drained by its gateway without a request from the brain.
             manual: released or drained from the API.
             gateway_gone: its managed gateway expired or was released by hand; it cannot reach a new one.
             register_timeout: never registered at its gateway in time.
             unhealthy: failed its health check three times in a row.
             lost: disappeared from the cloud without a reclaim notice.
-          enum: [reclaimed, scaled_down, rollout, drained, manual, register_timeout, unhealthy, lost, null]
+          enum: [reclaimed, scaled_down, rollout, drained, manual, register_timeout, unhealthy, deploy_failed, lost, null]
         throughput_per_s:
           type: [number, "null"]
           description: Completed requests per second over the last minute.
@@ -1043,10 +1131,25 @@ components:
 
     WorkloadStatus:
       type: object
-      required: [name, version, target_concurrency, current_concurrency, sla_p95_ms, replicas]
+      required: [name, revision, instances, up_to_date_instances, deploy_failure, target_concurrency, current_concurrency, sla_p95_ms, replicas]
       properties:
         name: { type: string }
-        version: { type: string }
+        revision:
+          type: string
+          description: |
+            Hash of everything a worker runs: the script (resolved from `script_name`), env,
+            artifact contents, port, health check, deploy timeout and generation.
+        instances:
+          type: integer
+          description: Workers not draining.
+        up_to_date_instances:
+          type: integer
+          description: Of those, the ones running `revision`. Show "3/4 updated" during a rollout.
+        deploy_failure:
+          description: Set when deploy() of the current revision failed. No worker is launched or redeployed with this revision until the workload settings change.
+          oneOf:
+            - $ref: "#/components/schemas/DeployFailure"
+            - type: "null"
         target_concurrency: { type: integer }
         current_concurrency: { type: integer }
         sla_p95_ms: { type: integer }
@@ -1135,12 +1238,36 @@ components:
                 description: Concurrency one instance takes; 0 for groups outside the plan.
               cost_per_hour: { type: number }
 
+    DeployFailure:
+      type: object
+      required: [revision, instance_id, at, error]
+      properties:
+        revision: { type: string }
+        instance_id: { type: string }
+        at: { type: string, format: date-time }
+        error:
+          type: string
+          description: The error and the last 4 KiB of what the script printed.
+
+    Artifact:
+      type: object
+      required: [name, sha256, size, uploaded_at]
+      properties:
+        name: { type: string }
+        sha256: { type: string }
+        size: { type: integer, format: int64 }
+        uploaded_at: { type: string, format: date-time }
+
     EventType:
       type: string
       enum:
         - instance.launched
         - instance.registered
         - instance.ready
+        - instance.redeploying
+        - instance.redeployed
+        - deploy.failed
+        - artifact.uploaded
         - instance.reclaim_notice
         - instance.draining
         - instance.terminated
@@ -1291,7 +1418,7 @@ components:
 
     SettingsBody:
       type: object
-      required: [regions, budget, placement, machines, workloads, images, gateway]
+      required: [regions, budget, placement, machines, scripts, workloads, images, gateway]
       properties:
         regions:
           type: array
@@ -1299,6 +1426,10 @@ components:
         budget: { $ref: "#/components/schemas/BudgetSettings" }
         placement: { $ref: "#/components/schemas/PlacementSettings" }
         machines: { $ref: "#/components/schemas/MachinePolicy" }
+        scripts:
+          type: array
+          description: Deploy scripts shared by several workloads, which differ only in env. Editing one redeploys every workload that uses it.
+          items: { $ref: "#/components/schemas/SharedScript" }
         workloads:
           type: array
           items: { $ref: "#/components/schemas/WorkloadSettings" }
@@ -1484,25 +1615,47 @@ components:
 
     WorkloadSettings:
       type: object
-      required: [name, kind, version, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      required: [name, script, script_name, env, artifacts, deploy_timeout_seconds, generation, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
       properties:
         name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
-        kind:
+        script:
           type: string
-          description: Name of a registered workload implementation, `container` or `process`.
-          examples: [container]
-        image:
+          description: |
+            Python 3 script, standard library only, run as root on every worker at boot and on
+            every redeploy. It must define `deploy()`, which starts the service (or replaces the
+            one a previous deploy started) so that it listens on PORT, and returns True. Anything
+            else, an exception, or running past deploy_timeout_seconds counts as a failure.
+            Empty when `script_name` is set.
+
+            Environment: everything in `env`, plus PORT, GLEANER_CORES, GLEANER_SLOTS,
+            GLEANER_WORKLOAD, GLEANER_REVISION, GLEANER_DIR (a directory the script may keep
+            state in) and GLEANER_ARTIFACTS (where `artifacts` are downloaded to). Docker is
+            installed on cloud images.
+        script_name:
           type: string
-          description: Image to run. Required for kind `container`.
-        command:
+          description: Name of a shared script in `scripts`, used instead of `script`. Empty when `script` is set.
+        env:
+          type: object
+          description: Environment for the script. Keys must not be PORT or start with GLEANER_.
+          additionalProperties: { type: string }
+        artifacts:
           type: array
-          description: Command line to run. Required for kind `process`, which is meant for local development.
+          description: Names of uploaded files (`/artifacts`) the worker downloads, checks and puts in GLEANER_ARTIFACTS before calling deploy().
           items: { type: string }
-        version: { type: string }
+        deploy_timeout_seconds:
+          type: integer
+          minimum: 10
+          maximum: 3600
+          description: Limit for downloading the artifacts, and separately for deploy(). The console defaults to 600.
+        generation:
+          type: integer
+          minimum: 0
+          description: Bumped by `POST /workloads/{name}/redeploy`. Keep the value you read when you PUT the settings.
         port:
           type: integer
           minimum: 0
-          description: Port the service listens on inside the container. Kind `process` gets a free port in the PORT environment variable and ignores this.
+          maximum: 65535
+          description: Port the service listens on, given to the script as PORT. 0 lets the agent pick a free one, for the local driver.
         health_check:
           type: object
           required: [path, interval_seconds]
@@ -1530,12 +1683,15 @@ components:
           minimum: 0
           maximum: 1
           description: Share of peak concurrency replica B must carry alone while A recovers.
-        setup:
+
+    SharedScript:
+      type: object
+      required: [name, script]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
+        script:
           type: string
-          description: |
-            Shell script run as root when the brain builds an image for a managed region,
-            for example to install the service or pull its container image. Changing it
-            rebuilds the images of all managed regions and rolls the instances over.
+          description: Same contract as WorkloadSettings.script. Workloads tell themselves apart by env.
 
     ImageSettings:
       type: object

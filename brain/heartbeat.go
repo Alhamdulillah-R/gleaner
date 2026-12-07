@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/wire"
+	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
 /**
@@ -71,6 +72,8 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 			counts.Draining++
 		case wire.WorkerRegistering:
 			counts.Registering++
+		case wire.WorkerUpdating:
+			counts.Updating++
 		}
 
 		t, ok := b.instances[w.InstanceID]
@@ -103,6 +106,25 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 		if state != wire.WorkerDraining && state != wire.WorkerDrained {
 			resp.Drain = append(resp.Drain, t.ID)
 		}
+	}
+
+	// 每次心跳都带上, gateway 按版本去重
+	for _, t := range b.instances {
+		if t.redeployTo == "" || t.drainRequested || t.GatewayID != hb.ID {
+			continue
+		}
+		w, ok := workloadSettings(b.settings, t.Workload)
+		if !ok {
+			continue
+		}
+		spec := b.workloadSpec(b.settings.SettingsBody, w)
+		if spec.Revision != t.redeployTo {
+			continue
+		}
+		if resp.Redeploy == nil {
+			resp.Redeploy = map[string]workload.Spec{}
+		}
+		resp.Redeploy[t.ID] = spec
 	}
 	return resp, terminates
 }
@@ -164,10 +186,21 @@ func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, n
 		})
 	}
 
+	if w.DeployError == "" && w.Revision != "" && w.Revision != t.Revision {
+		t.Revision = w.Revision
+		changed = true
+	}
+
 	switch w.State {
 	case wire.WorkerRegistering:
 		if t.State == StateLaunching {
 			t.State = StateRegistering
+			changed = true
+		}
+
+	case wire.WorkerUpdating:
+		if t.State == StateReady {
+			t.State = StateUpdating
 			changed = true
 		}
 
@@ -191,6 +224,23 @@ func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, n
 				Data:       mustJSON(map[string]float64{"boot_seconds": readyAt.Sub(t.LaunchedAt).Seconds()}),
 			})
 			b.completeRecovery(t)
+		}
+
+		if t.State == StateUpdating {
+			t.State = StateReady
+			changed = true
+		}
+		if t.redeployTo != "" && t.Revision == t.redeployTo {
+			b.emit(Event{
+				Type:       "instance.redeployed",
+				Region:     t.Region,
+				Workload:   t.Workload,
+				InstanceID: t.ID,
+				GatewayID:  gw.ID,
+				Message:    fmt.Sprintf("Instance %s runs %s revision %s and is taking work again, %.0f seconds after the redeploy started.", t.ID, t.Workload, t.Revision, now.Sub(t.redeployAt).Seconds()),
+				Data:       mustJSON(map[string]any{"revision": t.Revision, "seconds": now.Sub(t.redeployAt).Seconds()}),
+			})
+			t.redeployTo = ""
 		}
 
 	case wire.WorkerDraining, wire.WorkerDrained:
@@ -226,10 +276,17 @@ func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, n
 		}
 
 	case wire.WorkerFailed:
-		if !t.terminating {
-			t.terminating = true
-			*terminates = append(*terminates, terminateAction{id: t.ID, driver: t.Driver, reason: "unhealthy"})
+		if t.terminating {
+			break
 		}
+
+		reason := "unhealthy"
+		if w.DeployError != "" {
+			reason = "deploy_failed"
+			b.failDeploy(t, w.Revision, w.DeployError)
+		}
+		t.terminating = true
+		*terminates = append(*terminates, terminateAction{id: t.ID, driver: t.Driver, reason: reason})
 	}
 
 	if changed {
