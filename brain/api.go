@@ -106,8 +106,8 @@ func (b *Brain) withCORS(next http.Handler) http.Handler {
 func (b *Brain) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		// EventSource 带不了 header
-		if r.URL.Path == "/api/v1/events/stream" && token == "" {
+		// EventSource 带不了 header, SSE 接口都认 ?token=
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/stream") && token == "" {
 			token = r.URL.Query().Get("token")
 		}
 		if subtle.ConstantTimeCompare([]byte(token), []byte(b.cfg.AdminToken)) != 1 {
