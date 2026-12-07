@@ -1,8 +1,10 @@
 package brain
 
 import (
+	"cmp"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/wire"
@@ -30,6 +32,16 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 	gw.Version = hb.Version
 	gw.CertSHA256 = hb.CertSHA256
 	gw.lastHeartbeat = now
+	gw.Load = hb.Load
+	if hb.Load != nil {
+		gw.loadSum.CPUPercent += hb.Load.CPUPercent
+		gw.loadSum.MemoryUsedGiB += hb.Load.MemoryUsedGiB
+		gw.loadSum.MemoryTotalGiB = hb.Load.MemoryTotalGiB
+		gw.loadSum.NetRxMbps += hb.Load.NetRxMbps
+		gw.loadSum.NetTxMbps += hb.Load.NetTxMbps
+		gw.loadCount++
+	}
+	b.checkGatewayLoad(gw, hb.Load)
 
 	for _, wt := range hb.Traffic {
 		k := trafficKey{hb.Region, wt.Workload, hb.ID}
@@ -126,7 +138,35 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 		}
 		resp.Redeploy[t.ID] = spec
 	}
+
+	resp.Peers = b.gatewayPeers(gw)
 	return resp, terminates
+}
+
+/**
+ * gatewayPeers 列出同地域别的在线、没在换下的 gateway 的内网数据面, 换 gateway 时旧的靠它把请求转给新的, 调用方要持有 mu。
+ */
+func (b *Brain) gatewayPeers(self *gatewayState) []wire.GatewayPeer {
+	var peers []wire.GatewayPeer
+	for _, gw := range b.gateways {
+		if gw.ID == self.ID || gw.Driver != self.Driver || gw.Region != self.Region {
+			continue
+		}
+		if gw.Status != "online" || b.draining[gw.ID] || gw.CertSHA256 == "" {
+			continue
+		}
+		// 数据面监听所有网卡, 内网 IP 加公网端口就能连上
+		host, _, err1 := net.SplitHostPort(gw.PrivateAddr)
+		_, port, err2 := net.SplitHostPort(gw.PublicAddr)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		peers = append(peers, wire.GatewayPeer{ID: gw.ID, Addr: net.JoinHostPort(host, port), CertSHA256: gw.CertSHA256})
+	}
+	slices.SortFunc(peers, func(x, y wire.GatewayPeer) int {
+		return cmp.Compare(x.ID, y.ID)
+	})
+	return peers
 }
 
 /**

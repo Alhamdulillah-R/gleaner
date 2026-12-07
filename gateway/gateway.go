@@ -14,11 +14,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/certs"
+	"github.com/Alhamdulillah-R/gleaner/hostload"
 	"github.com/Alhamdulillah-R/gleaner/wire"
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
@@ -151,6 +153,12 @@ type Gateway struct {
 	// 还没转给 brain 的运行日志, 按实例
 	logs     map[string]*pendingLog
 	flushing bool
+
+	// 整机负载, 只有 linux 能采
+	meter    hostload.Meter
+	sampling bool
+	// 同地域别的 gateway, 本地没有 ready 的 worker 时把请求转过去, 按 gateway ID
+	peers map[string]*peerConn
 }
 
 func New(cfg *Config) *Gateway {
@@ -179,6 +187,8 @@ func New(cfg *Config) *Gateway {
 		freed:          make(chan struct{}),
 		traffic:        map[string]wire.Traffic{},
 		rejected:       map[string]int{},
+		sampling:       runtime.GOOS == "linux",
+		peers:          map[string]*peerConn{},
 	}
 }
 
@@ -516,8 +526,18 @@ func (g *Gateway) probe(ctx context.Context, url string) bool {
  * heartbeat 把 worker 状态报给 brain, 并执行它回复里的排空。
  */
 func (g *Gateway) heartbeat(ctx context.Context) {
+	var load *wire.MachineLoad
+	if g.sampling {
+		var err error
+		load, err = g.meter.Sample()
+		if err != nil {
+			log.Printf("[Warning] %v", err)
+		}
+	}
+
 	g.mu.Lock()
 	hb := wire.GatewayHeartbeat{
+		Load:        load,
 		ID:          g.cfg.ID,
 		Driver:      g.cfg.Driver,
 		Region:      g.cfg.Region,
@@ -618,6 +638,8 @@ func (g *Gateway) heartbeat(ctx context.Context) {
 			g.redeploy(wk, spec)
 		}
 	}
+
+	g.setPeers(out.Peers)
 
 	if out.Keep != nil {
 		go g.pruneCache(out.Keep)

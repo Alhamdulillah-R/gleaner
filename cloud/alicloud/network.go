@@ -12,6 +12,8 @@ import (
 	ecs "github.com/alibabacloud-go/ecs-20140526/v7/client"
 	"github.com/alibabacloud-go/tea/dara"
 	vpc "github.com/alibabacloud-go/vpc-20160428/v7/client"
+
+	"github.com/Alhamdulillah-R/gleaner/cloud"
 )
 
 // gleaner 自建的 VPC、交换机和安全组都带这个 tag
@@ -54,6 +56,17 @@ func (p *Provider) lookupNetwork(ctx context.Context, region string) (network, b
 	p.networks[region] = net
 	p.mu.Unlock()
 	return net, true, nil
+}
+
+/**
+ * NetworkOf 返回地域里已经有的网络, 导入 gateway 时给使用者看该开在哪个交换机和安全组里。
+ */
+func (p *Provider) NetworkOf(ctx context.Context, region string) (cloud.Network, bool, error) {
+	net, found, err := p.lookupNetwork(ctx, region)
+	if err != nil || !found {
+		return cloud.Network{}, false, err
+	}
+	return cloud.Network{SecurityGroupID: net.securityGroupID, Subnets: maps.Clone(net.vswitches)}, true, nil
 }
 
 /**

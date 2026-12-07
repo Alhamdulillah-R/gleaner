@@ -31,7 +31,11 @@ func (b *Brain) routes() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /overview", b.handleOverview)
 	api.HandleFunc("GET /gateways", b.handleListGateways)
+	api.HandleFunc("POST /gateways", b.handleImportGateway)
 	api.HandleFunc("GET /gateways/{id}", b.handleGetGateway)
+	api.HandleFunc("DELETE /gateways/{id}", b.handleRemoveGateway)
+	api.HandleFunc("POST /gateways/{id}/drain", b.handleDrainGateway)
+	api.HandleFunc("POST /gateways/{id}/resume", b.handleResumeGateway)
 	api.HandleFunc("GET /instances", b.handleListInstances)
 	api.HandleFunc("GET /instances/{id}", b.handleGetInstance)
 	api.HandleFunc("POST /instances/{id}/drain", b.handleDrainInstance)
@@ -68,9 +72,9 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("POST /control/terminate-all", b.handleTerminateAll)
 	api.HandleFunc("GET /drivers", b.handleListDrivers)
 	api.HandleFunc("GET /drivers/{driver}/regions/{region}/offerings", b.handleListOfferings)
-	api.HandleFunc("GET /drivers/{driver}/regions/{region}/gateway-price", b.handleGatewayPrice)
 	api.HandleFunc("GET /drivers/{driver}/price-comparison", b.handlePriceComparison)
 	api.HandleFunc("GET /regions", b.handleListRegions)
+	api.HandleFunc("POST /notifications/webhooks/{name}/test", b.handleTestWebhook)
 	api.HandleFunc("POST /drivers/{driver}/regions/{region}/rebuild-image", b.handleRebuildImage)
 	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
@@ -197,7 +201,7 @@ func (b *Brain) handleBinary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Brain) handleListRegions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"items": b.regionViews()})
+	writeJSON(w, http.StatusOK, map[string]any{"items": b.regionViews(r.Context())})
 }
 
 func (b *Brain) handleRebuildImage(w http.ResponseWriter, r *http.Request) {
@@ -209,12 +213,12 @@ func (b *Brain) handleRebuildImage(w http.ResponseWriter, r *http.Request) {
 
 	found := false
 	for _, rs := range b.settings.Regions {
-		if rs.Driver == driver && rs.Region == region && rs.Gateway.Mode == "managed" {
+		if rs.Driver == driver && rs.Region == region {
 			found = true
 		}
 	}
-	if !found {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("%s/%s is not a managed region", driver, region))
+	if !found || !slices.Contains(b.managedDrivers(), driver) {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("%s/%s is not a region the brain builds images for", driver, region))
 		return
 	}
 
@@ -246,6 +250,117 @@ func (b *Brain) handleGetGateway(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("gateway %q not found", id))
+}
+
+/**
+ * handleImportGateway 生成导入一台 gateway 的安装脚本, 机器由使用者自己开在地域的网络里。
+ */
+func (b *Brain) handleImportGateway(w http.ResponseWriter, r *http.Request) {
+	var req ImportGatewayRequest
+	if !decodeJSON(w, r, &req, true) {
+		return
+	}
+
+	if !slices.Contains(b.managedDrivers(), req.Driver) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("driver %q cannot look up instances, gateways can be imported for %v", req.Driver, b.managedDrivers()))
+		return
+	}
+	b.mu.Lock()
+	_, ok := regionSettings(b.settings, req.Driver, req.Region)
+	b.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("%s/%s is not in settings.regions", req.Driver, req.Region))
+		return
+	}
+
+	out, err := b.importGateway(r.Context(), req.Driver, req.Region)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, out)
+}
+
+/**
+ * handleDrainGateway 开始换下一台 gateway: 不再给它开 worker, 它上面的 worker 换到同地域别的 gateway。
+ */
+func (b *Brain) handleDrainGateway(w http.ResponseWriter, r *http.Request) {
+	b.setGatewayDraining(w, r, true)
+}
+
+/**
+ * handleResumeGateway 取消换下, 这台 gateway 重新可以接新 worker。
+ */
+func (b *Brain) handleResumeGateway(w http.ResponseWriter, r *http.Request) {
+	b.setGatewayDraining(w, r, false)
+}
+
+func (b *Brain) setGatewayDraining(w http.ResponseWriter, r *http.Request, draining bool) {
+	id := r.PathValue("id")
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	_, live := b.gateways[id]
+	_, imported := b.imported[id]
+	if !live && !imported {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("gateway %q not found", id))
+		return
+	}
+
+	err := b.saveDraining(r.Context(), id, draining)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"draining": draining})
+}
+
+/**
+ * handleRemoveGateway 删掉一台 gateway 的记录, 上面还有 worker 时拒绝, 先换下再删。机器本身由使用者释放。
+ */
+func (b *Brain) handleRemoveGateway(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	g, imported := b.imported[id]
+	gw, live := b.gateways[id]
+	if !live && !imported {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("gateway %q not found", id))
+		return
+	}
+
+	n := 0
+	for _, t := range b.instances {
+		if t.GatewayID == id {
+			n++
+		}
+	}
+	if n > 0 {
+		writeError(w, http.StatusConflict, "in_use", fmt.Sprintf("%d instances still run on gateway %s, drain it first and wait until they moved", n, id))
+		return
+	}
+	// 配置文件起的 gateway 没有记录, 还在跑的话下一次心跳又会出现
+	if !imported && gw.Status == "online" {
+		writeError(w, http.StatusConflict, "in_use", fmt.Sprintf("gateway %s runs from a config file and is still online, stop it first", id))
+		return
+	}
+
+	err := b.saveDraining(r.Context(), id, false)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	delete(b.drainedAnnounced, id)
+	if imported {
+		b.forgetGateway(r.Context(), g, "removed from the console")
+	} else {
+		delete(b.gateways, id)
+		b.clearGatewayAlerts(id)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (b *Brain) handleListInstances(w http.ResponseWriter, r *http.Request) {
@@ -427,7 +542,7 @@ func (b *Brain) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := validateSettings(body, b.driverNames(), b.managedDrivers())
+	err := validateSettings(body, b.driverNames())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
@@ -506,6 +621,8 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 	if req.Machines != nil {
 		policy = *req.Machines
 	}
+	// 风险系数按这次试算的选机规则算
+	s.Machines = policy
 	regions := req.Regions
 	if len(regions) == 0 {
 		for _, rs := range s.Regions {
@@ -564,7 +681,7 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 			rs.Reason = "no priced offering passes the machines policy"
 		}
 		for _, item := range plan.Items {
-			m, currency := sizedMachine(item, view.offerings)
+			m, currency := sizedMachine(s, item, view.offerings)
 			rs.Machines = append(rs.Machines, m)
 			rs.Slots += item.Count * item.Slots
 			rs.CostPerHour += item.CostPerHour
@@ -574,7 +691,9 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		resp.Regions = append(resp.Regions, rs)
 	}
 
-	plan, err := opt.Plan(r.Context(), combined, []optimizer.Demand{demand})
+	spread := demand
+	spread.SpreadRegions = req.SpreadRegions
+	plan, err := opt.Plan(r.Context(), combined, []optimizer.Demand{spread})
 	if err != nil {
 		writeInternal(w, err)
 		return
@@ -588,7 +707,7 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		resp.Combined.Reason = "no priced offering passes the machines policy"
 	}
 	for _, item := range plan.Items {
-		m, currency := sizedMachine(item, offerings[item.Region])
+		m, currency := sizedMachine(s, item, offerings[item.Region])
 		resp.Combined.Machines = append(resp.Combined.Machines, m)
 		resp.Combined.Slots += item.Count * item.Slots
 		resp.Combined.CostPerHour += item.CostPerHour
@@ -609,10 +728,10 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 }
 
 /**
- * sizedMachine 把方案里的一行配上这个机型最便宜可用区的报价, 同时返回币种。
+ * sizedMachine 把方案里的一行配上这个机型调度会挑的可用区的报价, 同时返回币种。
  */
-func sizedMachine(item optimizer.Item, offerings []cloud.Offering) (SizedMachine, string) {
-	off := cheapestIn(offerings, item.InstanceType)
+func sizedMachine(s Settings, item optimizer.Item, offerings []cloud.Offering) (SizedMachine, string) {
+	off := cheapestIn(s, offerings, item.InstanceType)
 	m := SizedMachine{
 		Region:           item.Region,
 		InstanceType:     item.InstanceType,
@@ -811,7 +930,7 @@ func (b *Brain) handleGetMetric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	series, err := b.metric(r.Context(), q.Get("name"), from, to, step, groupBy, q.Get("region"), q.Get("workload"))
+	series, err := b.metric(r.Context(), q.Get("name"), from, to, step, groupBy, q.Get("region"), q.Get("workload"), q.Get("gateway"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
@@ -834,7 +953,7 @@ func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	fillEmpty(&next.SettingsBody)
 
-	err := validateSettings(next.SettingsBody, b.driverNames(), b.managedDrivers())
+	err := validateSettings(next.SettingsBody, b.driverNames())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 		return
@@ -1257,45 +1376,6 @@ func parsePriceFilter(w http.ResponseWriter, r *http.Request, policy MachinePoli
 	return filter, true
 }
 
-func (b *Brain) handleGatewayPrice(w http.ResponseWriter, r *http.Request) {
-	driver := r.PathValue("driver")
-	region := r.PathValue("region")
-	if _, ok := b.providers[driver]; !ok {
-		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", driver))
-		return
-	}
-
-	q := r.URL.Query()
-	instanceType := q.Get("instance_type")
-	months, err1 := strconv.Atoi(q.Get("period_months"))
-	bandwidth, err2 := strconv.Atoi(q.Get("public_bandwidth_mbps"))
-	if instanceType == "" || err1 != nil || err2 != nil || bandwidth < 1 || !slices.Contains(periodMonthValues, months) {
-		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("instance_type, public_bandwidth_mbps (at least 1) and period_months (one of %v) are required", periodMonthValues))
-		return
-	}
-
-	quote, at, err := b.gatewayQuote(r.Context(), driver, region, instanceType, months, bandwidth)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
-		return
-	}
-
-	resp := GatewayPrice{
-		Driver:              driver,
-		Region:              region,
-		InstanceType:        instanceType,
-		PeriodMonths:        months,
-		PublicBandwidthMbps: bandwidth,
-		GatewayQuote: GatewayQuote{
-			FirstPayment:   quote.FirstPayment,
-			MonthlyRenewal: quote.MonthlyRenewal,
-			Currency:       quote.Currency,
-		},
-		AsOf: at,
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
 func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 	driver := r.PathValue("driver")
 	if _, ok := b.providers[driver]; !ok {
@@ -1312,18 +1392,6 @@ func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	gatewayType := q.Get("gateway_instance_type")
-	months, bandwidth := 1, 1
-	if gatewayType != "" {
-		var err1, err2 error
-		months, err1 = strconv.Atoi(q.Get("gateway_period_months"))
-		bandwidth, err2 = strconv.Atoi(q.Get("gateway_bandwidth_mbps"))
-		if err1 != nil || err2 != nil || bandwidth < 1 || !slices.Contains(periodMonthValues, months) {
-			writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("with gateway_instance_type, gateway_bandwidth_mbps (at least 1) and gateway_period_months (one of %v) are required", periodMonthValues))
-			return
-		}
-	}
-
 	available, err := b.providers[driver].Regions(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
@@ -1384,9 +1452,6 @@ func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 		resp.AsOf = &at
 	}
 
-	if gatewayType != "" {
-		b.attachGatewayPrices(r.Context(), driver, resp.Regions, gatewayType, months, bandwidth)
-	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

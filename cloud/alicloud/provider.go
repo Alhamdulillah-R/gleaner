@@ -286,6 +286,7 @@ func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering
 				MemoryGiB:    spec.memoryGiB,
 				Arch:         spec.arch,
 				Launchable:   slices.Contains(launchZones, zone),
+				Stock:        stocked[zone][instanceType],
 
 				Family:             spec.family,
 				FamilyLevel:        spec.level,
@@ -425,9 +426,9 @@ func goArch(cpuArchitecture string) (string, bool) {
 }
 
 /**
- * stockedTypes 返回地域里每个可用区按量 spot 有货、还在新售的机型。
+ * stockedTypes 返回地域里每个可用区按量 spot 有货的机型和它的库存状态 (cloud.StockWithStock / cloud.StockNoRestock)。
  */
-func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region string, spotDuration int) (map[string]map[string]bool, error) {
+func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region string, spotDuration int) (map[string]map[string]string, error) {
 	resp, err := client.DescribeAvailableResourceWithContext(ctx, &ecs.DescribeAvailableResourceRequest{
 		RegionId:            dara.String(region),
 		DestinationResource: dara.String("InstanceType"),
@@ -439,7 +440,7 @@ func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region 
 		return nil, fmt.Errorf("alicloud: DescribeAvailableResource %s: %w", region, err)
 	}
 
-	stocked := map[string]map[string]bool{}
+	stocked := map[string]map[string]string{}
 	if resp.Body.AvailableZones == nil {
 		return stocked, nil
 	}
@@ -454,14 +455,23 @@ func (p *Provider) stockedTypes(ctx context.Context, client *ecs.Client, region 
 				continue
 			}
 			for _, s := range r.SupportedResources.SupportedResource {
-				// ClosedWithStock 是可用区停止新售, 只给已有实例用
-				if dara.StringValue(s.Status) != "Available" || dara.StringValue(s.StatusCategory) != "WithStock" {
+				if dara.StringValue(s.Status) != "Available" {
+					continue
+				}
+				// WithStock 有货会补; ClosedWithStock 还有货但不再补, 开不开由 brain 的 machines.closed_stock_weight 定; 售罄的不要
+				var stock string
+				switch dara.StringValue(s.StatusCategory) {
+				case "WithStock":
+					stock = cloud.StockWithStock
+				case "ClosedWithStock":
+					stock = cloud.StockNoRestock
+				default:
 					continue
 				}
 				if stocked[zone] == nil {
-					stocked[zone] = map[string]bool{}
+					stocked[zone] = map[string]string{}
 				}
-				stocked[zone][dara.StringValue(s.Value)] = true
+				stocked[zone][dara.StringValue(s.Value)] = stock
 			}
 		}
 	}
@@ -547,8 +557,7 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 	if err != nil {
 		return cloud.Instance{}, err
 	}
-	spot := spec.SubscriptionMonths == 0
-	category, found, err := p.diskCategory(ctx, client, spec.Region, spec.Zone, spec.InstanceType, spot)
+	category, found, err := p.diskCategory(ctx, client, spec.Region, spec.Zone, spec.InstanceType, true)
 	if err != nil {
 		return cloud.Instance{}, err
 	}
@@ -568,31 +577,17 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 			Category: dara.String(category),
 			Size:     dara.String(strconv.Itoa(p.cfg.SystemDisk.SizeGiB)),
 		},
-		InstanceName: dara.String("gleaner"),
-		UserData:     dara.String(base64.StdEncoding.EncodeToString([]byte(spec.UserData))),
-		Amount:       dara.Int32(1),
-		ClientToken:  dara.String(rand.Text()),
+		InstanceName:             dara.String("gleaner"),
+		UserData:                 dara.String(base64.StdEncoding.EncodeToString([]byte(spec.UserData))),
+		Amount:                   dara.Int32(1),
+		ClientToken:              dara.String(rand.Text()),
+		SpotStrategy:             dara.String("SpotAsPriceGo"),
+		SpotDuration:             dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SpotInterruptionBehavior: dara.String("Terminate"),
 	}
-
-	if !spot {
-		req.InstanceChargeType = dara.String("PrePaid")
-		req.Period = dara.Int32(int32(spec.SubscriptionMonths))
-		req.PeriodUnit = dara.String("Month")
-		req.AutoRenew = dara.Bool(true)
-		req.AutoRenewPeriod = dara.Int32(1)
-		req.AutoPay = dara.Bool(true)
-	} else {
-		req.SpotStrategy = dara.String("SpotAsPriceGo")
-		req.SpotDuration = dara.Int32(int32(*p.cfg.SpotDurationHours))
-		req.SpotInterruptionBehavior = dara.String("Terminate")
-		if spec.MaxPricePerHour > 0 {
-			req.SpotStrategy = dara.String("SpotWithPriceLimit")
-			req.SpotPriceLimit = dara.Float32(float32(spec.MaxPricePerHour))
-		}
-	}
-	if spec.PublicBandwidthMbps > 0 {
-		req.InternetChargeType = dara.String("PayByTraffic")
-		req.InternetMaxBandwidthOut = dara.Int32(int32(spec.PublicBandwidthMbps))
+	if spec.MaxPricePerHour > 0 {
+		req.SpotStrategy = dara.String("SpotWithPriceLimit")
+		req.SpotPriceLimit = dara.Float32(float32(spec.MaxPricePerHour))
 	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Tags)) {
 		req.Tag = append(req.Tag, &ecs.RunInstancesRequestTag{
@@ -781,9 +776,16 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 		privateIP = dara.StringValue(raw.VpcAttributes.PrivateIpAddress.IpAddress[0])
 	}
 
+	// 公网 IP 要么是开机时分配的固定公网 IP, 要么是绑上去的 EIP, 带宽上限各记在各自那里
 	publicIP := ""
+	bandwidth := 0
 	if raw.PublicIpAddress != nil && len(raw.PublicIpAddress.IpAddress) > 0 {
 		publicIP = dara.StringValue(raw.PublicIpAddress.IpAddress[0])
+		bandwidth = int(dara.Int32Value(raw.InternetMaxBandwidthOut))
+	}
+	if raw.EipAddress != nil && dara.StringValue(raw.EipAddress.IpAddress) != "" {
+		publicIP = dara.StringValue(raw.EipAddress.IpAddress)
+		bandwidth = int(dara.Int32Value(raw.EipAddress.Bandwidth))
 	}
 
 	tags := map[string]string{}
@@ -803,13 +805,8 @@ func toInstance(region string, raw *ecs.DescribeInstancesResponseBodyInstancesIn
 		PublicIP:     publicIP,
 		LaunchedAt:   launchedAt,
 		Tags:         tags,
-	}
-	if dara.StringValue(raw.InstanceChargeType) == "PrePaid" {
-		expiresAt, err := time.Parse("2006-01-02T15:04Z", dara.StringValue(raw.ExpiredTime))
-		if err != nil {
-			return cloud.Instance{}, false, fmt.Errorf("alicloud: expired time of %s: %w", id, err)
-		}
-		inst.ExpiresAt = &expiresAt
+
+		PublicBandwidthMbps: bandwidth,
 	}
 	return inst, true, nil
 }

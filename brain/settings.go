@@ -17,15 +17,12 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
-// managed gateway 可选的购买月数
-var periodMonthValues = []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36}
-
 var familyLevels = []string{"entry", "enterprise", "credit_entry"}
 
 /**
  * validateSettings 检查一份设置, 返回所有问题而不是第一个。
  */
-func validateSettings(s SettingsBody, drivers []string, managedDrivers []string) error {
+func validateSettings(s SettingsBody, drivers []string) error {
 	var errs []error
 	bad := func(format string, args ...any) {
 		errs = append(errs, fmt.Errorf(format, args...))
@@ -54,25 +51,6 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 		if r.MaxSpotPrice != nil && *r.MaxSpotPrice <= 0 {
 			bad("%s.max_spot_price must be above 0 or null", p)
 		}
-
-		switch r.Gateway.Mode {
-		case "external":
-		case "managed":
-			if !slices.Contains(managedDrivers, r.Driver) {
-				bad("%s.gateway.mode managed needs a driver that creates networks and images (these do: %v)", p, managedDrivers)
-			}
-			if r.Gateway.InstanceType == "" {
-				bad("%s.gateway.instance_type is required for a managed gateway", p)
-			}
-			if r.Gateway.PublicBandwidthMbps < 1 {
-				bad("%s.gateway.public_bandwidth_mbps must be at least 1 for a managed gateway", p)
-			}
-			if !slices.Contains(periodMonthValues, r.Gateway.PeriodMonths) {
-				bad("%s.gateway.period_months must be 1-9, 12, 24 or 36 for a managed gateway", p)
-			}
-		default:
-			bad("%s.gateway.mode must be managed or external", p)
-		}
 	}
 
 	if s.Budget.Currency == "" {
@@ -93,6 +71,9 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 	}
 	if s.Placement.StabilityWeight < 0 {
 		bad("placement.stability_weight must not be negative")
+	}
+	if s.Placement.InterruptionWeight < 0 {
+		bad("placement.interruption_weight must not be negative")
 	}
 	if s.Placement.BenchmarkMinutes < 1 {
 		bad("placement.benchmark_minutes must be at least 1")
@@ -120,9 +101,20 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 			bad("%s.script is empty", p)
 		}
 	}
+	validateWebhooks(s.Notifications, bad)
+
+	enabled := 0
+	for _, r := range s.Regions {
+		if r.Enabled {
+			enabled++
+		}
+	}
 	names := map[string]bool{}
 	for i, w := range s.Workloads {
 		p := fmt.Sprintf("workloads[%d]", i)
+		if w.SpreadRegions && enabled < 2 {
+			bad("%s.spread_regions needs at least two enabled regions, %d are enabled", p, enabled)
+		}
 		if !namePattern.MatchString(w.Name) {
 			bad("%s.name %q must match %s", p, w.Name, namePattern)
 		}
@@ -226,6 +218,9 @@ func validateMachines(m MachinePolicy) []error {
 	if m.MaxCPU != 0 && m.MaxCPU < max(m.MinCPU, 2) {
 		bad("machines.max_cpu must be 0 or at least min_cpu and 2")
 	}
+	if m.ClosedStockWeight < 0 || m.ClosedStockWeight > 1 {
+		bad("machines.closed_stock_weight must be 0 to 1")
+	}
 	if m.MaxInterruptionRate != nil && (*m.MaxInterruptionRate < 0 || *m.MaxInterruptionRate > 1) {
 		bad("machines.max_interruption_rate must be between 0 and 1 or null")
 	}
@@ -278,6 +273,9 @@ func (m MachinePolicy) rejects(off cloud.Offering) string {
 	}
 	if m.MaxCPU > 0 && off.CPU > m.MaxCPU {
 		return fmt.Sprintf("%d vCPUs is above the maximum of %d", off.CPU, m.MaxCPU)
+	}
+	if off.Stock == cloud.StockNoRestock && m.ClosedStockWeight <= 0 {
+		return "the cloud no longer restocks it and machines.closed_stock_weight is 0"
 	}
 	if m.MaxInterruptionRate != nil {
 		if off.InterruptionRate == nil {

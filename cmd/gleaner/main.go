@@ -63,19 +63,21 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   gleaner brain   -config brain.json
   gleaner gateway -config gateway.json
+  gleaner gateway -state-dir /var/lib/gleaner   (a gateway imported from the console)
   gleaner standalone -config standalone.json   (brain and gateway in one process)
   gleaner agent   -driver <cloud driver>
-  gleaner node    -driver <cloud driver>   (runs as agent or gateway, as the user data says)
+  gleaner node    -driver <cloud driver>   (boot entry of the worker image, runs the agent)
   gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key`)
 }
 
 /**
- * runNode 是 brain 做的镜像里的开机入口, 按 UserData 里的角色当 agent 或 gateway。
+ * runNode 是 brain 做的镜像里的开机入口, UserData 的角色是 agent 时跑 agent。
  */
 func runNode(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("node", flag.ExitOnError)
 	driver := fs.String("driver", "", "cloud driver this instance runs on")
-	stateDir := fs.String("state-dir", "/var/lib/gleaner", "where a gateway keeps its identity")
+	// 镜像里的开机命令带着它, 改命令要重做所有镜像, 所以照收不用
+	_ = fs.String("state-dir", "/var/lib/gleaner", "unused, accepted because worker images pass it")
 	err := fs.Parse(args)
 	if err != nil {
 		return err
@@ -99,13 +101,10 @@ func runNode(ctx context.Context, args []string) error {
 		return fmt.Errorf("node: decode user data: %w", err)
 	}
 
-	switch role.Role {
-	case wire.RoleAgent:
-		return agent.Run(ctx, *driver)
-	case wire.RoleGateway:
-		return gateway.RunManaged(ctx, *driver, *stateDir)
+	if role.Role != wire.RoleAgent {
+		return fmt.Errorf("node: user data has unknown role %q", role.Role)
 	}
-	return fmt.Errorf("node: user data has unknown role %q", role.Role)
+	return agent.Run(ctx, *driver)
 }
 
 /**
@@ -241,10 +240,17 @@ func runBrain(ctx context.Context, args []string) error {
 
 func runGateway(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
-	configPath := fs.String("config", "gateway.json", "gateway config file")
+	configPath := fs.String("config", "", "gateway config file")
+	stateDir := fs.String("state-dir", "", "state directory of a gateway imported from the console, holding join.json")
 	err := fs.Parse(args)
 	if err != nil {
 		return err
+	}
+	if (*configPath == "") == (*stateDir == "") {
+		return errors.New("gateway: give exactly one of -config and -state-dir")
+	}
+	if *stateDir != "" {
+		return gateway.RunJoined(ctx, *stateDir)
 	}
 
 	cfg, err := gateway.LoadConfig(*configPath)

@@ -43,10 +43,7 @@
         "enabled": true,
         "preference_weight": 1,
         "max_instances": 2,
-        "max_spot_price": null,
-        "gateway": {
-          "mode": "external"
-        }
+        "max_spot_price": null
       },
       {
         "driver": "alicloud",
@@ -54,13 +51,7 @@
         "enabled": true,
         "preference_weight": 0.5,
         "max_instances": 2,
-        "max_spot_price": null,
-        "gateway": {
-          "mode": "managed",
-          "instance_type": "ecs.e-c1m1.large",
-          "public_bandwidth_mbps": 20,
-          "period_months": 1
-        }
+        "max_spot_price": null
       }
     ],
     "budget": {

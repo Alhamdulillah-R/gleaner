@@ -26,10 +26,7 @@
         "enabled": true,
         "preference_weight": 1,
         "max_instances": 4,
-        "max_spot_price": null,
-        "gateway": {
-          "mode": "external"
-        }
+        "max_spot_price": null
       }
     ],
     "budget": {

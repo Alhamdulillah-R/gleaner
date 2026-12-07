@@ -509,7 +509,8 @@ func (s *store) setKV(ctx context.Context, key, value string) error {
 	return nil
 }
 
-func (s *store) saveManagedGateway(ctx context.Context, g managedGateway) error {
+// 表名沿用 managed gateway 时期的, 东京那台的记录直接接着用
+func (s *store) saveGateway(ctx context.Context, g importedGateway) error {
 	body, err := json.Marshal(g)
 	if err != nil {
 		return err
@@ -517,38 +518,38 @@ func (s *store) saveManagedGateway(ctx context.Context, g managedGateway) error 
 
 	_, err = s.db.ExecContext(ctx, `INSERT INTO managed_gateways (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body`, g.ID, string(body))
 	if err != nil {
-		return fmt.Errorf("store: save managed gateway %s: %w", g.ID, err)
+		return fmt.Errorf("store: save gateway %s: %w", g.ID, err)
 	}
 	return nil
 }
 
-func (s *store) deleteManagedGateway(ctx context.Context, id string) error {
+func (s *store) deleteGateway(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM managed_gateways WHERE id = ?`, id)
 	if err != nil {
-		return fmt.Errorf("store: delete managed gateway %s: %w", id, err)
+		return fmt.Errorf("store: delete gateway %s: %w", id, err)
 	}
 	return nil
 }
 
-func (s *store) managedGateways(ctx context.Context) ([]managedGateway, error) {
+func (s *store) gatewayRecords(ctx context.Context) ([]importedGateway, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT body FROM managed_gateways`)
 	if err != nil {
-		return nil, fmt.Errorf("store: list managed gateways: %w", err)
+		return nil, fmt.Errorf("store: list gateways: %w", err)
 	}
 	defer closeRows(rows)
 
-	var list []managedGateway
+	var list []importedGateway
 	for rows.Next() {
 		var body string
 		err = rows.Scan(&body)
 		if err != nil {
-			return nil, fmt.Errorf("store: scan managed gateway: %w", err)
+			return nil, fmt.Errorf("store: scan gateway: %w", err)
 		}
 
-		var g managedGateway
+		var g importedGateway
 		err = json.Unmarshal([]byte(body), &g)
 		if err != nil {
-			return nil, fmt.Errorf("store: decode managed gateway: %w", err)
+			return nil, fmt.Errorf("store: decode gateway: %w", err)
 		}
 		list = append(list, g)
 	}

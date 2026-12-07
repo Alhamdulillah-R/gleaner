@@ -53,14 +53,18 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 		EffectiveCost: map[string]float64{},
 	}
 
-	// 每台的有效成本 = 时价 × (1 + 稳定权重 × 日回收次数) / 地域偏好权重
+	// 每台的有效成本 = 时价 × 风险系数 × (1 + 稳定权重 × 日回收次数) / 地域偏好权重
 	instanceCost := map[string]float64{}
 	byRegion := map[string][]optimizer.Candidate{}
 	for _, c := range state.Candidates {
 		if c.CPU < 2 || c.RegionWeight <= 0 {
 			continue
 		}
-		cost := c.SpotPrice * (1 + state.StabilityWeight*c.ReclaimsPerDay) / c.RegionWeight
+		risk := c.RiskFactor
+		if risk <= 0 {
+			risk = 1
+		}
+		cost := c.SpotPrice * risk * (1 + state.StabilityWeight*c.ReclaimsPerDay) / c.RegionWeight
 		instanceCost[c.Key()] = cost
 		plan.EffectiveCost[c.Key()] = cost / float64(c.CPU-1)
 
@@ -82,6 +86,10 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 		}
 
 		sp, ok := place(byRegion, regions, instanceCost, d, state.MaxInstances, used)
+		if !ok && d.SpreadRegions {
+			reasons = append(reasons, fmt.Sprintf("no room for %s in two regions", d.Workload))
+			continue
+		}
 		if !ok {
 			reasons = append(reasons, fmt.Sprintf("no room for two instances of %s", d.Workload))
 			continue
@@ -109,8 +117,8 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 }
 
 /**
- * place 把 d 的目标并发分到各地域, 总有效成本最低, 合计至少两台, 每个地域不超过剩下的名额;
- * 哪种分法都凑不够时, 取能放下最多并发里最便宜的。连两台都开不出来时 ok 为 false。
+ * place 把 d 的目标并发分到各地域, 总有效成本最低, 合计至少两台 (d.SpreadRegions 时至少两个地域), 每个地域不超过剩下的名额;
+ * 哪种分法都凑不够时, 取能放下最多并发里最便宜的。连两台 (两个地域) 都开不出来时 ok 为 false。
  */
 func place(
 	byRegion map[string][]optimizer.Candidate,
@@ -122,9 +130,9 @@ func place(
 ) (spread, bool) {
 	need := d.TargetConcurrency
 
-	// best[s][n]: 已经看过的地域合计盖住 s 个并发 (s 封顶 need)、开了 n 台 (n 封顶 2) 时最便宜的分法
-	best := make([][3]*spread, need+1)
-	best[0][0] = &spread{}
+	// best[s][n][r]: 已经看过的地域合计盖住 s 个并发 (s 封顶 need)、开了 n 台 (n 封顶 2)、用了 r 个地域 (r 封顶 2) 时最便宜的分法
+	best := make([][3][3]*spread, need+1)
+	best[0][0][0] = &spread{}
 
 	for _, rk := range regions {
 		room := maxInstances[rk] - used[rk]
@@ -144,29 +152,30 @@ func place(
 		}
 		curve := regionCurve(cheapestPerSlots(parts, instanceCost), instanceCost, need, room)
 
-		next := make([][3]*spread, need+1)
+		next := make([][3][3]*spread, need+1)
+		copy(next, best)
 		for s := range best {
-			next[s] = best[s]
-		}
-		for s := range best {
-			for n, prev := range best[s] {
-				if prev == nil {
-					continue
-				}
-				for k := 1; k <= need; k++ {
-					for _, m := range curve[k] {
-						if m == nil {
-							continue
-						}
-						to := min(need, s+k)
-						tn := min(2, n+m.instances)
-						cur := next[to][tn]
-						if cur != nil && prev.cost+m.cost > cur.cost+1e-9 {
-							continue
-						}
-						cand := prev.with(*m)
-						if cur == nil || cand.better(*cur) {
-							next[to][tn] = &cand
+			for n := range best[s] {
+				for r, prev := range best[s][n] {
+					if prev == nil {
+						continue
+					}
+					for k := 1; k <= need; k++ {
+						for _, m := range curve[k] {
+							if m == nil {
+								continue
+							}
+							to := min(need, s+k)
+							tn := min(2, n+m.instances)
+							tr := min(2, r+1)
+							cur := next[to][tn][tr]
+							if cur != nil && prev.cost+m.cost > cur.cost+1e-9 {
+								continue
+							}
+							cand := prev.with(*m)
+							if cur == nil || cand.better(*cur) {
+								next[to][tn][tr] = &cand
+							}
 						}
 					}
 				}
@@ -176,7 +185,10 @@ func place(
 	}
 
 	for s := need; s > 0; s-- {
-		sp := best[s][2]
+		sp := best[s][2][2]
+		if !d.SpreadRegions && (sp == nil || (best[s][2][1] != nil && best[s][2][1].better(*sp))) {
+			sp = best[s][2][1]
+		}
 		if sp == nil {
 			continue
 		}

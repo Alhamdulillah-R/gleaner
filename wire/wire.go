@@ -12,10 +12,7 @@ import (
 )
 
 // 实例的角色, 写在 UserData 的 role 里, gleaner node 按它决定跑什么
-const (
-	RoleAgent   = "agent"
-	RoleGateway = "gateway"
-)
+const RoleAgent = "agent"
 
 /**
  * NodeRole 只读 UserData 里的角色。
@@ -118,13 +115,16 @@ type LogBatch struct {
 }
 
 /**
- * MachineLoad 是 agent 采的整机 CPU 和内存占用。
+ * MachineLoad 是 agent 或 gateway 采的整机负载。
  */
 type MachineLoad struct {
 	// 最近一段的 CPU 占用, 0 到 100, 所有核平均
 	CPUPercent     float64 `json:"cpu_percent"`
 	MemoryUsedGiB  float64 `json:"memory_used_gib"`
 	MemoryTotalGiB float64 `json:"memory_total_gib"`
+	// 最近一段所有网卡 (不算 lo) 合计的收发速率, 公网和内网流量都在里面
+	NetRxMbps float64 `json:"net_rx_mbps"`
+	NetTxMbps float64 `json:"net_tx_mbps"`
 }
 
 // LatencyBucketsMs 是请求耗时直方图每一格的上界, 直方图比它多一格放更慢的
@@ -139,6 +139,9 @@ type Traffic struct {
 	Failures int `json:"failures"`
 	// 按 LatencyBucketsMs 分格的请求数
 	Latency []int `json:"latency"`
+	// 客户端发来的和回给客户端的消息字节数
+	BytesIn  int64 `json:"bytes_in"`
+	BytesOut int64 `json:"bytes_out"`
 }
 
 /**
@@ -147,6 +150,8 @@ type Traffic struct {
 func (t *Traffic) Add(o Traffic) {
 	t.Requests += o.Requests
 	t.Failures += o.Failures
+	t.BytesIn += o.BytesIn
+	t.BytesOut += o.BytesOut
 	if len(t.Latency) == 0 {
 		t.Latency = make([]int, len(LatencyBucketsMs)+1)
 	}
@@ -156,13 +161,15 @@ func (t *Traffic) Add(o Traffic) {
 }
 
 /**
- * Observe 记一次请求。
+ * Observe 记一次请求, in 和 out 是这次请求和响应的字节数。
  */
-func (t *Traffic) Observe(ms float64, failed bool) {
+func (t *Traffic) Observe(ms float64, failed bool, in, out int64) {
 	if len(t.Latency) == 0 {
 		t.Latency = make([]int, len(LatencyBucketsMs)+1)
 	}
 	t.Requests++
+	t.BytesIn += in
+	t.BytesOut += out
 	if failed {
 		t.Failures++
 	}
@@ -282,26 +289,29 @@ type GatewayHeartbeat struct {
 	CertSHA256 string `json:"cert_sha256"`
 	// 上次心跳以来每个服务的统计
 	Traffic []WorkloadTraffic `json:"traffic"`
+	// gateway 这台机器的负载, 只有 linux 能采, 其他系统为 nil
+	Load *MachineLoad `json:"load,omitempty"`
 }
 
 /**
- * GatewayUserData 是 brain 开 gateway 时交给它的启动数据。
+ * GatewayJoin 是导入 gateway 时安装脚本写下的报到信息, gateway 第一次启动时拿它换身份。
  */
-type GatewayUserData struct {
-	Role  string `json:"role"`
+type GatewayJoin struct {
 	Brain string `json:"brain"`
 	// brain 用自签证书时的指纹
 	BrainCertSHA256 string `json:"brain_cert_sha256"`
+	Driver          string `json:"driver"`
 	// 一次性注册 token, 换这台 gateway 自己的密钥
 	EnrollToken string `json:"enroll_token"`
 }
 
 /**
- * EnrollRequest 是 brain 开出来的 gateway 第一次启动时向 brain 报到。
+ * EnrollRequest 是导入的 gateway 第一次启动时向 brain 报到。
  */
 type EnrollRequest struct {
 	InstanceID  string `json:"instance_id"`
 	EnrollToken string `json:"enroll_token"`
+	PrivateIP   string `json:"private_ip"`
 }
 
 /**
@@ -329,6 +339,18 @@ type HeartbeatResponse struct {
 	Redeploy map[string]workload.Spec `json:"redeploy,omitempty"`
 	// gateway 缓存里还要留着的文件的 sha256, 其余的可以删, 为 nil 时不删
 	Keep []string `json:"keep,omitempty"`
+	// 同地域别的在线、没在换下的 gateway, 本地一台 ready 的 worker 都没有时把请求转给它们
+	Peers []GatewayPeer `json:"peers,omitempty"`
+}
+
+/**
+ * GatewayPeer 是同地域另一台 gateway 的数据面, 走内网。
+ */
+type GatewayPeer struct {
+	ID string `json:"id"`
+	// 数据面的内网地址 host:port
+	Addr       string `json:"addr"`
+	CertSHA256 string `json:"cert_sha256"`
 }
 
 /**

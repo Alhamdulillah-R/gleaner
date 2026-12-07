@@ -27,6 +27,8 @@ type Offering struct {
 	Launchable bool
 	// 云厂商给的近期 spot 中断率 (0~1), 不提供时为 nil
 	InterruptionRate *float64
+	// 库存状态, 见 StockWithStock / StockNoRestock; 空当 StockWithStock
+	Stock string
 	// 规格族, 比如 ecs.u1
 	Family string
 	// 机型级别: entry 入门级 (共享物理核等), enterprise 企业级, credit_entry 突发型; 云厂商不提供时为空
@@ -34,6 +36,13 @@ type Offering struct {
 	// 突发型实例的基准 CPU 百分比, 其他机型为 nil
 	BaselineCPUPercent *int
 }
+
+const (
+	// 有货, 会持续补货
+	StockWithStock = "with_stock"
+	// 还有货, 但不再补货
+	StockNoRestock = "closed_with_stock"
+)
 
 /**
  * SpotPrice 是一种机型在一个可用区的当前 spot 价。
@@ -57,10 +66,6 @@ type LaunchSpec struct {
 	// 出价上限, 0 表示跟随市场价
 	MaxPricePerHour float64
 	Tags            map[string]string
-	// 大于 0 时买包年包月实例, 按这个月数购买并按月自动续费, gateway 用
-	SubscriptionMonths int
-	// 公网出带宽 Mbps, 0 表示不分配公网 IP
-	PublicBandwidthMbps int
 }
 
 type InstanceState string
@@ -84,8 +89,8 @@ type Instance struct {
 	PublicIP     string
 	LaunchedAt   time.Time
 	Tags         map[string]string
-	// 包年包月实例的到期时间, 其他实例为 nil
-	ExpiresAt *time.Time
+	// 公网出方向的带宽上限 Mbps, 没有公网 IP 时为 0
+	PublicBandwidthMbps int
 }
 
 /**
@@ -124,11 +129,22 @@ type Metadata interface {
 }
 
 /**
+ * Network 是一个地域里 worker 开机用的网络, 导入 gateway 时要把机器开在同一个网络里。
+ */
+type Network struct {
+	SecurityGroupID string
+	// 可用区 -> 交换机或子网
+	Subnets map[string]string
+}
+
+/**
  * NetworkProvisioner 是可选能力: 在一个地域里建好开机需要的网络, 已经有的直接复用。
  */
 type NetworkProvisioner interface {
 	// publicPorts 是要对公网开放的 TCP 端口, 返回能开机的可用区
 	EnsureNetwork(ctx context.Context, region string, publicPorts []int) ([]string, error)
+	// 地域里已经有的网络, 还没建时 found 为 false
+	NetworkOf(ctx context.Context, region string) (net Network, found bool, err error)
 }
 
 /**
@@ -152,29 +168,11 @@ type ImageBuilder interface {
 }
 
 /**
- * SubscriptionQuote 是一台包年包月实例的报价, 不含按流量计费的公网流量。
- */
-type SubscriptionQuote struct {
-	// 首次购买 months 个月要付的钱
-	FirstPayment float64
-	// 之后每月续费的钱
-	MonthlyRenewal float64
-	Currency       string
-}
-
-/**
- * SubscriptionPricer 是可选能力: 给包年包月实例询价, 控制台在买 gateway 前展示费用。
- */
-type SubscriptionPricer interface {
-	SubscriptionPrice(ctx context.Context, region, instanceType string, months, publicBandwidthMbps int) (SubscriptionQuote, error)
-}
-
-/**
- * InstanceManager 是可选能力: 原地维护长期运行的实例, brain 用它管包年包月的 gateway。
+ * InstanceManager 是可选能力: 看和原地维护不归 brain 开关的实例, brain 用它管导入的 gateway。
  */
 type InstanceManager interface {
-	// 开关包年包月实例的自动续费, 关掉后实例到期释放
-	SetAutoRenew(ctx context.Context, region, instanceID string, renew bool) error
+	// 按 ID 查实例, 只返回还活着的, 不要求带 gleaner 的 tag
+	Describe(ctx context.Context, region string, ids []string) ([]Instance, error)
 	// 在实例上以 root 跑 shell 脚本, 返回输出, 脚本失败时 error 里带输出
 	RunScript(ctx context.Context, region, instanceID, script string) (string, error)
 }

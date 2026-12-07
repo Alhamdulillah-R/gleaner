@@ -55,9 +55,12 @@ type Instance struct {
 }
 
 type Gateway struct {
-	ID              string         `json:"id"`
-	Driver          string         `json:"driver"`
-	Region          string         `json:"region"`
+	ID     string `json:"id"`
+	Driver string `json:"driver"`
+	Region string `json:"region"`
+	// imported: 从控制台导入的; config: 用配置文件起的 (单地域部署和老的办公室 gateway)
+	Source string `json:"source"`
+	// pending: 导入命令还没在机器上跑; online / offline 看心跳
 	Status          string         `json:"status"`
 	PublicAddr      string         `json:"public_addr"`
 	PrivateAddr     string         `json:"private_addr"`
@@ -68,6 +71,39 @@ type Gateway struct {
 	Workers         GatewayWorkers `json:"workers"`
 	// 客户端入口证书的指纹, SDK 用它固定证书
 	CertSHA256 string `json:"cert_sha256"`
+	// 正在换下来: 不再给它开 worker, 它上面的 worker 换到同地域别的 gateway
+	Draining bool `json:"draining"`
+	// 导入的 gateway 所在的云实例
+	InstanceID string     `json:"instance_id,omitempty"`
+	CreatedAt  *time.Time `json:"created_at,omitempty"`
+	EnrolledAt *time.Time `json:"enrolled_at,omitempty"`
+	// 跑的 gleaner 和 brain 发的一样, 配置文件起的 gateway 为 null
+	UpToDate *bool `json:"up_to_date"`
+	// 这台机器的负载, 不是 linux 或还没采到时为 null
+	Load *wire.MachineLoad `json:"load"`
+	// 公网出方向带宽上限, 从云 API 读, 读不到时为 null
+	PublicBandwidthMbps *int `json:"public_bandwidth_mbps"`
+	// 网卡发送速率占公网带宽上限的比例, 内网流量也算在里面, 所以是偏高的估计
+	BandwidthUsage *float64 `json:"bandwidth_usage"`
+}
+
+/**
+ * GatewayImport 是导入一台 gateway 的安装脚本, 在自己开好的机器上以 root 跑一次。
+ */
+type GatewayImport struct {
+	ID            string    `json:"id"`
+	Driver        string    `json:"driver"`
+	Region        string    `json:"region"`
+	InstallScript string    `json:"install_script"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	// 安全组要对客户端放行的数据面端口, 和对 worker 放行的注册端口
+	PublicPort  int `json:"public_port"`
+	PrivatePort int `json:"private_port"`
+}
+
+type ImportGatewayRequest struct {
+	Driver string `json:"driver"`
+	Region string `json:"region"`
 }
 
 type GatewayWorkers struct {
@@ -215,14 +251,17 @@ type PlannedMachine struct {
 }
 
 type Candidate struct {
-	Driver                string   `json:"driver"`
-	Region                string   `json:"region"`
-	InstanceType          string   `json:"instance_type"`
-	CPU                   int      `json:"cpu"`
-	MemoryGiB             float64  `json:"memory_gib"`
-	Arch                  string   `json:"arch"`
-	SpotPrice             float64  `json:"spot_price"`
-	Stock                 *string  `json:"stock"`
+	Driver           string   `json:"driver"`
+	Region           string   `json:"region"`
+	InstanceType     string   `json:"instance_type"`
+	CPU              int      `json:"cpu"`
+	MemoryGiB        float64  `json:"memory_gib"`
+	Arch             string   `json:"arch"`
+	SpotPrice        float64  `json:"spot_price"`
+	Stock            *string  `json:"stock"`
+	InterruptionRate *float64 `json:"interruption_rate"`
+	// 云厂商的回收风险折成的成本系数, 见 placement.interruption_weight 和 machines.closed_stock_weight
+	RiskFactor            float64  `json:"risk_factor"`
 	ThroughputPerInstance *float64 `json:"throughput_per_instance"`
 	P95Ms                 *float64 `json:"p95_ms"`
 	ReclaimsPerDay        *float64 `json:"reclaims_per_day"`
@@ -320,25 +359,33 @@ type SettingsBody struct {
 	Workloads []WorkloadSettings `json:"workloads"`
 	Images    []ImageSettings    `json:"images"`
 	Gateway   GatewaySettings    `json:"gateway"`
+	// 事件推送, 接告警渠道用
+	Notifications NotificationSettings `json:"notifications"`
+}
+
+type NotificationSettings struct {
+	Webhooks []Webhook `json:"webhooks"`
+}
+
+/**
+ * Webhook 把选中的事件逐条 POST 到一个地址, 请求体就是 Event。
+ */
+type Webhook struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	// 事件类型, 或者 gateway.* 这样的前缀, * 表示全部
+	Events []string `json:"events"`
+	// 不空时请求带 X-Gleaner-Signature: sha256=<请求体的 HMAC-SHA256>
+	Secret string `json:"secret"`
 }
 
 type RegionSettings struct {
-	Driver           string        `json:"driver"`
-	Region           string        `json:"region"`
-	Enabled          bool          `json:"enabled"`
-	PreferenceWeight float64       `json:"preference_weight"`
-	MaxInstances     int           `json:"max_instances"`
-	MaxSpotPrice     *float64      `json:"max_spot_price"`
-	Gateway          RegionGateway `json:"gateway"`
-}
-
-type RegionGateway struct {
-	// managed: brain 建网络、做镜像、买包年包月实例当 gateway; external: 自己部署的 gateway
-	Mode                string `json:"mode"`
-	InstanceType        string `json:"instance_type,omitempty"`
-	PublicBandwidthMbps int    `json:"public_bandwidth_mbps,omitempty"`
-	// 首次购买的月数, 之后按月自动续费
-	PeriodMonths int `json:"period_months,omitempty"`
+	Driver           string   `json:"driver"`
+	Region           string   `json:"region"`
+	Enabled          bool     `json:"enabled"`
+	PreferenceWeight float64  `json:"preference_weight"`
+	MaxInstances     int      `json:"max_instances"`
+	MaxSpotPrice     *float64 `json:"max_spot_price"`
 }
 
 type BudgetSettings struct {
@@ -349,9 +396,11 @@ type BudgetSettings struct {
 }
 
 type PlacementSettings struct {
-	Optimizer        string  `json:"optimizer"`
-	StabilityWeight  float64 `json:"stability_weight"`
-	BenchmarkMinutes int     `json:"benchmark_minutes"`
+	Optimizer       string  `json:"optimizer"`
+	StabilityWeight float64 `json:"stability_weight"`
+	// 云厂商给的中断率折进有效成本: 时价 × (1 + 这个权重 × 中断率), 0 表示不看
+	InterruptionWeight float64 `json:"interruption_weight"`
+	BenchmarkMinutes   int     `json:"benchmark_minutes"`
 	// 每台 worker 留给系统的内存, 不算进服务的槽位
 	ReservedMemoryGiB float64 `json:"reserved_memory_gib"`
 }
@@ -369,6 +418,8 @@ type MachinePolicy struct {
 	MaxCPU int `json:"max_cpu"`
 	// 可用区里这个机型近期中断率的上限 0~1, null 表示不限; 设了时没有中断率的不开
 	MaxInterruptionRate *float64 `json:"max_interruption_rate"`
+	// 云厂商不再补货的机型 (closed_with_stock) 的权重 0~1, 有效成本除以它; 0 表示不开
+	ClosedStockWeight float64 `json:"closed_stock_weight"`
 	// allow: 只开 list 里的; deny: 不开 list 里的
 	ListMode string `json:"list_mode"`
 	// 机型 (ecs.u1-c1m1.2xlarge) 或规格族 (ecs.u1)
@@ -405,6 +456,8 @@ type WorkloadSettings struct {
 	// 所有地域合计的并发槽位数, brain 按有效成本在启用的地域之间分, 整个服务至少两台
 	TargetConcurrency int `json:"target_concurrency"`
 	SLAP95Ms          int `json:"sla_p95_ms"`
+	// 机器至少分到两个地域, 至少要启用两个地域才能打开
+	SpreadRegions bool `json:"spread_regions"`
 }
 
 type HealthCheck struct {
@@ -416,17 +469,25 @@ type HealthCheck struct {
  * RegionStatus 是一个地域准备到哪一步了。
  */
 type RegionStatus struct {
-	Driver      string `json:"driver"`
-	Region      string `json:"region"`
-	Enabled     bool   `json:"enabled"`
-	GatewayMode string `json:"gateway_mode"`
+	Driver  string `json:"driver"`
+	Region  string `json:"region"`
+	Enabled bool   `json:"enabled"`
 	// 后台任务正在跑
-	Provisioning   bool                   `json:"provisioning"`
-	Stage          string                 `json:"stage"`
-	LastError      string                 `json:"last_error"`
-	NetworkReady   bool                   `json:"network_ready"`
-	Image          *RegionImage           `json:"image"`
-	ManagedGateway *RegionGatewayInstance `json:"managed_gateway"`
+	Provisioning bool         `json:"provisioning"`
+	Stage        string       `json:"stage"`
+	LastError    string       `json:"last_error"`
+	NetworkReady bool         `json:"network_ready"`
+	Image        *RegionImage `json:"image"`
+	// worker 开在这个网络里, 导入的 gateway 也要开在同一个交换机和安全组里, 还没建时为 null
+	Network *RegionNetwork `json:"network"`
+	// 这个地域的 gateway ID
+	Gateways []string `json:"gateways"`
+}
+
+type RegionNetwork struct {
+	SecurityGroupID string `json:"security_group_id"`
+	// 可用区 -> 交换机或子网
+	Subnets map[string]string `json:"subnets"`
 }
 
 type RegionImage struct {
@@ -434,20 +495,6 @@ type RegionImage struct {
 	Version string `json:"version"`
 	// 和当前的服务 setup、gleaner 版本一致
 	Current bool `json:"current"`
-}
-
-type RegionGatewayInstance struct {
-	ID         string     `json:"id"`
-	InstanceID string     `json:"instance_id"`
-	PublicIP   string     `json:"public_ip"`
-	PrivateIP  string     `json:"private_ip"`
-	LaunchedAt time.Time  `json:"launched_at"`
-	EnrolledAt *time.Time `json:"enrolled_at"`
-	ExpiresAt  *time.Time `json:"expires_at"`
-	// 关掉后到期释放
-	AutoRenew bool `json:"auto_renew"`
-	// 跑的 gleaner 和 brain 发的是同一个
-	UpToDate bool `json:"up_to_date"`
 }
 
 type ImageSettings struct {
@@ -496,7 +543,7 @@ type ControlState struct {
 type Driver struct {
 	Name    string   `json:"name"`
 	Regions []string `json:"regions"`
-	// 能建网络、做镜像, 地域可以用 managed gateway
+	// 能建网络、做镜像、查实例: brain 给它的地域准备网络和 worker 镜像, 也能往它的地域导入 gateway
 	ManagedRegions bool `json:"managed_regions"`
 }
 
@@ -539,22 +586,6 @@ type MachineClass struct {
 /**
  * GatewayQuote 是包年包月 gateway 的报价, 公网流量另按流量计费。
  */
-type GatewayQuote struct {
-	FirstPayment   float64 `json:"first_payment"`
-	MonthlyRenewal float64 `json:"monthly_renewal"`
-	Currency       string  `json:"currency"`
-}
-
-type GatewayPrice struct {
-	Driver              string `json:"driver"`
-	Region              string `json:"region"`
-	InstanceType        string `json:"instance_type"`
-	PeriodMonths        int    `json:"period_months"`
-	PublicBandwidthMbps int    `json:"public_bandwidth_mbps"`
-	GatewayQuote
-	AsOf time.Time `json:"as_of"`
-}
-
 /**
  * OfferingPrice 是一个地域里某个机型最便宜的可用区报价。
  */
@@ -571,8 +602,10 @@ type OfferingPrice struct {
 	PricePerGiBHour        float64  `json:"price_per_gib_hour"`
 	Currency               string   `json:"currency"`
 	InterruptionRate       *float64 `json:"interruption_rate"`
-	Launchable             bool     `json:"launchable"`
-	NotLaunchableReason    string   `json:"not_launchable_reason"`
+	// with_stock / closed_with_stock
+	Stock               string `json:"stock"`
+	Launchable          bool   `json:"launchable"`
+	NotLaunchableReason string `json:"not_launchable_reason"`
 	MachineClass
 }
 
@@ -587,9 +620,7 @@ type RegionPrice struct {
 	Cheapest  *OfferingPrice  `json:"cheapest"`
 	Offerings []OfferingPrice `json:"offerings"`
 	// 查这个地域的报价失败时的原因
-	Error        string        `json:"error"`
-	Gateway      *GatewayQuote `json:"gateway"`
-	GatewayError string        `json:"gateway_error"`
+	Error string `json:"error"`
 }
 
 /**
@@ -606,6 +637,8 @@ type SizingRequest struct {
 	MaxInstances int `json:"max_instances"`
 	// 不给时用 settings 里的
 	Machines *MachinePolicy `json:"machines"`
+	// combined 至少分到两个地域
+	SpreadRegions bool `json:"spread_regions"`
 }
 
 type Sizing struct {

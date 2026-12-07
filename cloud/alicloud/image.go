@@ -50,7 +50,7 @@ func (p *Provider) BuildImage(ctx context.Context, spec cloud.ImageBuildSpec, pr
 		return "", err
 	}
 	for _, z := range slices.Sorted(maps.Keys(net.vswitches)) {
-		if !stocked[z][p.cfg.BuilderInstanceType] {
+		if stocked[z][p.cfg.BuilderInstanceType] != cloud.StockWithStock {
 			continue
 		}
 

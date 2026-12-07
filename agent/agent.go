@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
+	"github.com/Alhamdulillah-R/gleaner/hostload"
 	"github.com/Alhamdulillah-R/gleaner/wire"
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
@@ -126,10 +127,10 @@ func Run(ctx context.Context, driver string) error {
 	failureSent := false
 
 	// 每次重注册带上这段时间的整机负载, 只有 linux 能采
-	var meter loadMeter
+	var meter hostload.Meter
 	sampling := runtime.GOOS == "linux"
 	if sampling {
-		_, err = meter.sample()
+		_, err = meter.Sample()
 		if err != nil {
 			log.Printf("[Warning] %v", err)
 		}
@@ -202,7 +203,7 @@ func Run(ctx context.Context, driver string) error {
 			}
 
 			if sampling {
-				load, err := meter.sample()
+				load, err := meter.Sample()
 				if err != nil {
 					log.Printf("[Warning] %v", err)
 				}

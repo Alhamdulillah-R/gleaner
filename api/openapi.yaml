@@ -68,6 +68,7 @@ paths:
     get:
       tags: [gateways]
       summary: List regional gateways
+      description: "Imported gateways, gateways started from a config file, and imports whose install script has not run yet (`status: pending`)."
       operationId: listGateways
       parameters:
         - $ref: "#/components/parameters/Region"
@@ -85,6 +86,35 @@ paths:
                     items: { $ref: "#/components/schemas/Gateway" }
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [gateways]
+      summary: Import a gateway you launched yourself
+      description: |
+        The brain never buys gateways. Launch a Linux machine yourself (Ubuntu, systemd,
+        x86-64, a public IP, the billing you want) in the region's network: one of the
+        subnets in `RegionStatus.network.subnets` and its security group
+        `RegionStatus.network.security_group_id`, which already lets clients reach
+        `public_port` and workers reach `private_port`. Then run the returned
+        `install_script` as root on it, once, within `expires_at`. It installs gleaner as the
+        `gleaner-gateway` service; the gateway enrolls, gets its own secret, and shows up
+        `online`. The brain reads its addresses and public bandwidth cap from the cloud and
+        upgrades its gleaner in place when the brain is upgraded.
+        To replace a gateway that is too small: import the new one, wait until it is
+        online, then `POST /gateways/{id}/drain` the old one.
+      operationId: importGateway
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImportGatewayRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GatewayImport" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
 
   /gateways/{id}:
     get:
@@ -99,6 +129,68 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Gateway" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [gateways]
+      summary: Remove a gateway
+      description: |
+        Forgets the gateway; release its machine yourself afterwards. 409 `in_use` while
+        instances still run on it (drain it first and wait for `gateway.drained`), or while a
+        gateway started from a config file is still online. A pending import can always be
+        removed, which invalidates its install script.
+      operationId: removeGateway
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204": { description: Removed }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /gateways/{id}/drain:
+    post:
+      tags: [gateways]
+      summary: Replace a gateway
+      description: |
+        No new workers go to this gateway. Its workers are replaced like in a rollout: new
+        ones launch behind another online gateway of the region, and each old one is drained
+        and released only once the new ones are ready, so capacity never drops. Without
+        another online gateway in the region nothing moves until one comes up. When no
+        instance is left, `gateway.drained` fires and the gateway can be removed.
+      operationId: drainGateway
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draining]
+                properties:
+                  draining: { type: boolean }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /gateways/{id}/resume:
+    post:
+      tags: [gateways]
+      summary: Stop replacing a gateway
+      description: It takes new workers again. Workers already moved stay where they are.
+      operationId: resumeGateway
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draining]
+                properties:
+                  draining: { type: boolean }
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
@@ -656,6 +748,10 @@ paths:
             enum: [region, instance_type, workload, gateway, instance]
         - $ref: "#/components/parameters/Region"
         - $ref: "#/components/parameters/Workload"
+        - name: gateway
+          in: query
+          description: Keep one gateway, for the metrics labelled by gateway.
+          schema: { type: string }
       responses:
         "200":
           description: OK
@@ -939,30 +1035,6 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
-  /drivers/{driver}/regions/{region}/gateway-price:
-    get:
-      tags: [drivers]
-      summary: Price of a managed gateway before buying it
-      description: Asks the cloud what the subscription gateway would cost. Works for regions that are not enabled yet. Quotes are cached for an hour.
-      operationId: getGatewayPrice
-      parameters:
-        - { name: driver, in: path, required: true, schema: { type: string } }
-        - { name: region, in: path, required: true, schema: { type: string } }
-        - { name: instance_type, in: query, required: true, schema: { type: string } }
-        - name: period_months
-          in: query
-          required: true
-          schema: { type: integer, enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36] }
-        - { name: public_bandwidth_mbps, in: query, required: true, schema: { type: integer, minimum: 1 } }
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/GatewayPrice" }
-        "4XX": { $ref: "#/components/responses/Error" }
-        "5XX": { $ref: "#/components/responses/Error" }
-
   /drivers/{driver}/price-comparison:
     get:
       tags: [drivers]
@@ -973,7 +1045,7 @@ paths:
         allow or deny list never filters, it only sets `launchable`. Catalogs and prices are
         read in the background and kept for an hour: the first calls return few prices and
         `refreshing: true`; poll until `refreshing` is false. `pending_prices` counts what is
-        still queued. Gateway prices are added when `gateway_instance_type` is given.
+        still queued.
       operationId: comparePrices
       parameters:
         - { name: driver, in: path, required: true, schema: { type: string } }
@@ -1009,18 +1081,6 @@ paths:
           in: query
           description: Keep zones whose interruption rate is at most this, 0 to 1; empty means no limit. When set, zones without a rate are dropped. Defaults to `machines.max_interruption_rate`.
           schema: { type: string }
-        - name: gateway_instance_type
-          in: query
-          description: Quote a managed gateway of this type in every region that has prices.
-          schema: { type: string }
-        - name: gateway_period_months
-          in: query
-          description: Required with `gateway_instance_type`.
-          schema: { type: integer, enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36] }
-        - name: gateway_bandwidth_mbps
-          in: query
-          description: Required with `gateway_instance_type`.
-          schema: { type: integer, minimum: 1 }
       responses:
         "200":
           description: OK
@@ -1030,14 +1090,37 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /notifications/webhooks/{name}/test:
+    post:
+      tags: [settings]
+      summary: Send a test event to a webhook
+      description: Posts one `notification.test` event to the webhook in the saved settings, once, without retries, and reports how it went.
+      operationId: testWebhook
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [delivered, error]
+                properties:
+                  delivered: { type: boolean }
+                  error: { type: string, description: "Why it failed, empty when delivered." }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
   /regions:
     get:
       tags: [drivers]
       summary: Setup progress of every region in the settings
       description: |
-        For a region with a managed gateway the brain creates the network, builds the
-        image and launches the gateway in the background. Poll this, or follow the
-        `region.*`, `image.*` and `gateway.*` events, to show progress.
+        For every enabled region of a driver with `managed_regions`, the brain creates the
+        network and builds the worker image in the background. Poll this, or follow the
+        `region.*` and `image.*` events, to show progress. Gateways are imported separately,
+        see `POST /gateways`.
       operationId: listRegions
       responses:
         "200":
@@ -1057,11 +1140,10 @@ paths:
   /drivers/{driver}/regions/{region}/rebuild-image:
     post:
       tags: [drivers]
-      summary: Build a fresh image for a managed region
+      summary: Build a fresh worker image for a region
       description: |
-        Images are rebuilt automatically when a workload's `setup` or the brain's gleaner
-        binary changes. Use this to pick up a newer base image. The new image replaces
-        running instances through a rollout.
+        Images are rebuilt automatically when the image recipe changes. Use this to pick up
+        a newer base image. The new image replaces running instances through a rollout.
       operationId: rebuildImage
       parameters:
         - name: driver
@@ -1186,7 +1268,7 @@ components:
         severity: { type: string, enum: [warning, critical] }
         kind:
           type: string
-          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_expiring, gateway_maintenance, instance_type_unavailable, deploy_failed]
+          enum: [gateway_lost, register_timeout, budget_cap_hit, below_target, driver_error, region_setup, gateway_maintenance, gateway_overloaded, instance_type_unavailable, deploy_failed, notification_failed]
         message: { type: string }
         since: { type: string, format: date-time }
         gateway_id: { type: [string, "null"] }
@@ -1194,16 +1276,20 @@ components:
 
     Gateway:
       type: object
-      required: [id, driver, region, status, public_addr, private_addr, version, capacity, in_flight, workers, cert_sha256]
+      required: [id, driver, region, source, status, public_addr, private_addr, version, capacity, in_flight, workers, cert_sha256, draining, up_to_date, load, public_bandwidth_mbps, bandwidth_usage]
       properties:
         id: { type: string }
         driver: { type: string }
         region: { type: string }
+        source:
+          type: string
+          enum: [imported, config]
+          description: "`imported`: added with `POST /gateways`. `config`: started from a gateway config file (single-region setups, older deployments); the brain does not upgrade it."
         status:
           type: string
-          enum: [online, lost, provisioning]
-          description: "`provisioning`: the brain bought this gateway and is waiting for its first heartbeat; the address fields are empty."
-        public_addr: { type: string, examples: ["116.62.213.60:17443"] }
+          enum: [online, lost, pending]
+          description: "`pending`: imported, its install script has not run yet; the address fields are empty."
+        public_addr: { type: string, examples: ["116.62.213.60:17620"] }
         private_addr: { type: string }
         version: { type: string }
         last_heartbeat_at: { type: [string, "null"], format: date-time }
@@ -1222,6 +1308,53 @@ components:
         cert_sha256:
           type: string
           description: SHA-256 of the certificate on the client endpoint at `public_addr`. Clients pin it; empty until the first heartbeat.
+        draining:
+          type: boolean
+          description: Being replaced, see `POST /gateways/{id}/drain`.
+        instance_id: { type: [string, "null"], description: "Cloud instance of an imported gateway, known once it enrolled." }
+        created_at: { type: [string, "null"], format: date-time, description: When the install script was created. }
+        enrolled_at: { type: [string, "null"], format: date-time }
+        up_to_date:
+          type: [boolean, "null"]
+          description: The gateway runs the brain's gleaner. When false the brain reinstalls it in place, which interrupts traffic for a few seconds. Null for config gateways and pending imports.
+        load:
+          description: Machine load from the last heartbeat (every 5 seconds); null off Linux and before the second heartbeat. History is in the `gateway_*` metrics.
+          oneOf:
+            - $ref: "#/components/schemas/MachineLoad"
+            - type: "null"
+        public_bandwidth_mbps:
+          type: [integer, "null"]
+          description: Outbound public bandwidth cap of the instance, read from the cloud. Null when unknown.
+        bandwidth_usage:
+          type: [number, "null"]
+          description: |
+            `load.net_tx_mbps / public_bandwidth_mbps`. The NIC counter also holds private
+            traffic to workers, so this overestimates. A `gateway_overloaded` alert fires when
+            CPU stays above 85%, memory above 90% or this above 80% for a minute.
+
+    GatewayImport:
+      type: object
+      required: [id, driver, region, install_script, expires_at, public_port, private_port]
+      properties:
+        id: { type: string }
+        driver: { type: string }
+        region: { type: string }
+        install_script:
+          type: string
+          description: Bash script to run once as root on the new machine. It holds a one-time token; show it with a copy button.
+        expires_at:
+          type: string
+          format: date-time
+          description: The token stops working after this; a pending import is then removed.
+        public_port: { type: integer, description: Data-plane port clients connect to. }
+        private_port: { type: integer, description: Port workers register at. }
+
+    ImportGatewayRequest:
+      type: object
+      required: [driver, region]
+      properties:
+        driver: { type: string }
+        region: { type: string, description: Must be in `settings.regions`. }
 
     InstanceState:
       type: string
@@ -1272,7 +1405,7 @@ components:
             deploy_failed: the deploy script exited non-zero or timed out, or the worker did not take work again after a redeploy.
             drained: drained by its gateway without a request from the brain.
             manual: released or drained from the API.
-            gateway_gone: its managed gateway expired or was released by hand; it cannot reach a new one.
+            gateway_gone: its gateway was removed or its machine released; the worker cannot reach another one.
             register_timeout: never registered at its gateway in time.
             unhealthy: failed its health check three times in a row.
             lost: disappeared from the cloud without a reclaim notice.
@@ -1290,8 +1423,8 @@ components:
 
     MachineLoad:
       type: object
-      description: Whole-machine load the agent reports every 15 seconds; absent until the second report.
-      required: [cpu_percent, memory_used_gib, memory_total_gib]
+      description: Whole-machine load an agent reports every 15 seconds and a gateway every 5; absent until the second report.
+      required: [cpu_percent, memory_used_gib, memory_total_gib, net_rx_mbps, net_tx_mbps]
       properties:
         cpu_percent:
           type: number
@@ -1300,6 +1433,10 @@ components:
           type: number
           description: MemTotal minus MemAvailable.
         memory_total_gib: { type: number }
+        net_rx_mbps:
+          type: number
+          description: Received over all NICs except lo since the previous report, public and private traffic together.
+        net_tx_mbps: { type: number, description: "Sent, same as `net_rx_mbps`." }
 
     WorkloadStatus:
       type: object
@@ -1369,7 +1506,16 @@ components:
         memory_gib: { type: number }
         arch: { type: string, enum: [amd64, arm64] }
         spot_price: { type: number }
-        stock: { type: [string, "null"], enum: [plenty, low, none, null] }
+        stock:
+          type: string
+          enum: [with_stock, closed_with_stock]
+          description: Stock of the zone the brain would launch in. `closed_with_stock`, the cloud still has some but will not restock.
+        interruption_rate:
+          type: [number, "null"]
+          description: Recent interruption rate the cloud gives for that zone, 0 to 1.
+        risk_factor:
+          type: number
+          description: "Multiplies the spot price in the effective cost: (1 + placement.interruption_weight x interruption_rate), divided by machines.closed_stock_weight for closed_with_stock."
         throughput_per_instance:
           type: [number, "null"]
           description: Measured requests per second per instance. Null until measured.
@@ -1517,10 +1663,13 @@ components:
         - recovery.completed
         - gateway.online
         - gateway.lost
-        - gateway.launched
+        - gateway.import_created
         - gateway.enrolled
-        - gateway.released
-        - gateway.renewal_changed
+        - gateway.removed
+        - gateway.draining
+        - gateway.resumed
+        - gateway.drained
+        - gateway.overloaded
         - gateway.updated
         - gateway.maintenance_failed
         - region.network_ready
@@ -1618,7 +1767,14 @@ components:
         spend_per_hour: current hourly spend.
         reclaims: reclaim notices per bucket.
         recovery_seconds: average recovery time of reclaims in the bucket.
-      enum: [capacity, in_flight, throughput, p95_ms, error_rate, rejected, cpu_percent, memory_used_gib, instances, spend_per_hour, reclaims, recovery_seconds]
+        traffic_in_mbps: data-plane request bytes clients sent through a gateway, Mbit/s, labelled by region, workload and gateway.
+        traffic_out_mbps: data-plane response bytes a gateway sent back to clients, Mbit/s.
+        gateway_cpu_percent: gateway machine CPU, 0 to 100, averaged over the minute; groups are averaged.
+        gateway_memory_used_gib: gateway machine memory in use; groups are averaged.
+        gateway_net_rx_mbps: gateway NIC receive rate, public and private together.
+        gateway_net_tx_mbps: gateway NIC send rate, public and private together.
+        gateway_bandwidth_usage: gateway_net_tx_mbps / public bandwidth cap, imported gateways whose cap is known; groups are averaged.
+      enum: [capacity, in_flight, throughput, p95_ms, error_rate, rejected, cpu_percent, memory_used_gib, instances, spend_per_hour, reclaims, recovery_seconds, traffic_in_mbps, traffic_out_mbps, gateway_cpu_percent, gateway_memory_used_gib, gateway_net_rx_mbps, gateway_net_tx_mbps, gateway_bandwidth_usage]
 
     MetricSeries:
       type: object
@@ -1678,12 +1834,44 @@ components:
           type: array
           items: { $ref: "#/components/schemas/ImageSettings" }
         gateway: { $ref: "#/components/schemas/GatewaySettings" }
+        notifications: { $ref: "#/components/schemas/NotificationSettings" }
+
+    NotificationSettings:
+      type: object
+      description: Optional; omitted means no webhooks.
+      required: [webhooks]
+      properties:
+        webhooks:
+          type: array
+          items: { $ref: "#/components/schemas/Webhook" }
+
+    Webhook:
+      type: object
+      description: |
+        Every matching event is POSTed to `url` as the JSON `Event`, with headers
+        `X-Gleaner-Event` (type) and `X-Gleaner-Event-Id`. A non-2xx answer or no answer in
+        10 seconds is retried after 2 s, 10 s and 1 min; after that the event is dropped for
+        this webhook and a `notification_failed` alert stays up until a later delivery
+        succeeds. Events come at least once and may arrive out of order; dedupe by id.
+        Bridge to chat, mail or SMS yourself, e.g. a small function that formats `message`.
+      required: [name, url, events]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
+        url: { type: string, format: uri }
+        events:
+          type: array
+          minItems: 1
+          description: Event types, prefixes such as `gateway.*`, or `*` for all.
+          items: { type: string }
+          examples: [[gateway.overloaded, gateway.lost, budget.cap_hit, "instance.launch_failed"]]
+        secret:
+          type: string
+          description: "When set, requests carry `X-Gleaner-Signature: sha256=<hex HMAC-SHA256 of the body with this secret>`. It is returned by GET /settings like the rest."
 
     RegionSettings:
       type: object
-      required: [driver, region, enabled, preference_weight, max_instances, gateway]
+      required: [driver, region, enabled, preference_weight, max_instances]
       properties:
-        gateway: { $ref: "#/components/schemas/RegionGateway" }
         driver: { type: string }
         region: { type: string }
         enabled: { type: boolean }
@@ -1696,42 +1884,13 @@ components:
           type: [number, "null"]
           description: Bid cap per instance-hour. Null follows the market price.
 
-    RegionGateway:
-      type: object
-      required: [mode]
-      properties:
-        mode:
-          type: string
-          enum: [managed, external]
-          description: |
-            `managed`: the brain creates the network, builds the image and buys a
-            subscription (monthly) gateway instance itself; enabling the region is all it
-            takes. Only drivers with `Driver.managed_regions` support it.
-            The brain never deletes a managed gateway. It upgrades and repairs it in place,
-            and when the region no longer needs it, it turns auto-renew off so the
-            instance is released when it expires. Enabling the region again before that
-            turns auto-renew back on and keeps the same instance and IP.
-            `external`: you deploy the network, image and gateway yourself.
-        instance_type:
-          type: string
-          description: Required for `managed`. Pick from the region's offerings; their prices are spot prices, not the gateway's.
-        public_bandwidth_mbps:
-          type: integer
-          minimum: 1
-          description: Required for `managed`. Public bandwidth of the gateway, billed by traffic.
-        period_months:
-          type: integer
-          enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36]
-          description: Required for `managed`. Months paid at purchase; after that it renews monthly.
-
     RegionStatus:
       type: object
-      required: [driver, region, enabled, gateway_mode, provisioning, stage, last_error, network_ready, image, managed_gateway]
+      required: [driver, region, enabled, provisioning, stage, last_error, network_ready, image, network, gateways]
       properties:
         driver: { type: string }
         region: { type: string }
         enabled: { type: boolean }
-        gateway_mode: { type: string, enum: [managed, external] }
         provisioning:
           type: boolean
           description: A setup step is running in the background.
@@ -1747,10 +1906,25 @@ components:
           oneOf:
             - $ref: "#/components/schemas/RegionImage"
             - type: "null"
-        managed_gateway:
+        network:
+          description: Where workers launch. Launch an imported gateway in one of these subnets with this security group. Null until the network exists.
           oneOf:
-            - $ref: "#/components/schemas/RegionGatewayInstance"
+            - $ref: "#/components/schemas/RegionNetwork"
             - type: "null"
+        gateways:
+          type: array
+          description: IDs of the region's gateways, see `GET /gateways`.
+          items: { type: string }
+
+    RegionNetwork:
+      type: object
+      required: [security_group_id, subnets]
+      properties:
+        security_group_id: { type: string }
+        subnets:
+          type: object
+          description: Zone to subnet (vSwitch on Alibaba Cloud).
+          additionalProperties: { type: string }
 
     RegionImage:
       type: object
@@ -1761,30 +1935,6 @@ components:
         current:
           type: boolean
           description: False while a new image for changed workload setups is being built.
-
-    RegionGatewayInstance:
-      type: object
-      required: [id, instance_id, public_ip, private_ip, launched_at, enrolled_at, expires_at, auto_renew, up_to_date]
-      properties:
-        id: { type: string }
-        instance_id: { type: string }
-        public_ip: { type: string }
-        private_ip: { type: string }
-        launched_at: { type: string, format: date-time }
-        enrolled_at:
-          type: [string, "null"]
-          format: date-time
-          description: Null until the gateway has fetched its credentials from the brain.
-        expires_at:
-          type: [string, "null"]
-          format: date-time
-          description: End of the paid period. Null until the brain has read it from the cloud.
-        auto_renew:
-          type: boolean
-          description: False once the region no longer needs the gateway; it is then released at `expires_at`.
-        up_to_date:
-          type: boolean
-          description: The gateway runs the same gleaner binary as the brain. When false the brain reinstalls it in place, which interrupts traffic for a few seconds.
 
     BudgetSettings:
       type: object
@@ -1810,6 +1960,14 @@ components:
           type: number
           minimum: 0
           description: How much a high reclaim rate raises effective cost.
+        interruption_weight:
+          type: number
+          minimum: 0
+          description: |
+            How much the interruption rate the cloud gives raises effective cost: the spot
+            price is multiplied by (1 + interruption_weight x rate). 0 ignores it; 5 makes a
+            zone at 20% cost twice its price. Our own reclaim counts (`stability_weight`) only
+            exist after running there; this works before. Omitted means 0.
         benchmark_minutes:
           type: integer
           minimum: 1
@@ -1845,6 +2003,15 @@ components:
           minimum: 0
           maximum: 1
           description: Highest recent interruption rate of the zone and type. Null means no limit. When set, offerings without a rate are not launched.
+        closed_stock_weight:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: |
+            Offerings the cloud still has but will not restock (`stock: closed_with_stock`).
+            0 never launches them; above 0 allows them with the effective cost divided by this
+            weight, so 0.5 counts them at twice their price and 1 like any other. Sold-out
+            offerings are never listed. Omitted means 0.
         list_mode:
           type: string
           enum: [allow, deny]
@@ -1933,6 +2100,12 @@ components:
             redundancy, runs at least two workers for the whole workload, and uses at most two
             instance types per region.
         sla_p95_ms: { type: integer, minimum: 1 }
+        spread_regions:
+          type: boolean
+          description: |
+            Put the workload's machines in at least two regions, so it survives one region
+            failing, at the cost of the cheapest split that does. Needs at least two enabled
+            regions; the console should disable the switch otherwise. Omitted means false.
 
     SharedScript:
       type: object
@@ -1945,7 +2118,7 @@ components:
 
     ImageSettings:
       type: object
-      description: The brain writes the entries of managed regions itself after each image build.
+      description: The brain writes these entries itself after each image build.
       required: [driver, region, image_id, version]
       properties:
         driver: { type: string }
@@ -2030,7 +2203,7 @@ components:
           items: { type: string }
         managed_regions:
           type: boolean
-          description: The driver creates networks and images, so its regions can use a managed gateway.
+          description: The driver creates networks and images and looks up instances, so the brain prepares its regions by itself and gateways can be imported into them.
 
     MachineClass:
       type: object
@@ -2094,35 +2267,6 @@ components:
           type: integer
           description: Instance types still waiting for a price; they appear in `items` once priced.
 
-    GatewayQuote:
-      type: object
-      description: Price of a subscription gateway. Public traffic is billed separately by volume and is not included.
-      required: [first_payment, monthly_renewal, currency]
-      properties:
-        first_payment:
-          type: number
-          description: Charged when the gateway is bought, for `period_months`.
-        monthly_renewal:
-          type: number
-          description: Charged every month after the first period.
-        currency: { type: string }
-
-    GatewayPrice:
-      allOf:
-        - $ref: "#/components/schemas/GatewayQuote"
-        - type: object
-          required: [driver, region, instance_type, period_months, public_bandwidth_mbps, as_of]
-          properties:
-            driver: { type: string }
-            region: { type: string }
-            instance_type: { type: string }
-            period_months: { type: integer }
-            public_bandwidth_mbps: { type: integer }
-            as_of:
-              type: string
-              format: date-time
-              description: When the cloud was asked; quotes are cached for an hour.
-
     OfferingPrice:
       description: The cheapest zone of one instance type in a region; a zone the brain can launch in is preferred over a cheaper one it cannot.
       allOf:
@@ -2146,12 +2290,16 @@ components:
               type: [number, "null"]
               minimum: 0
               maximum: 1
+            stock:
+              type: string
+              enum: [with_stock, closed_with_stock]
+              description: "`closed_with_stock`: the cloud still has some but will not restock; launchable only when `machines.closed_stock_weight` is above 0."
             launchable: { type: boolean }
             not_launchable_reason: { type: string }
 
     RegionPrice:
       type: object
-      required: [region, enabled, cheapest, offerings, error, gateway, gateway_error]
+      required: [region, enabled, cheapest, offerings, error]
       properties:
         region: { type: string }
         enabled:
@@ -2169,12 +2317,6 @@ components:
         error:
           type: string
           description: Why the region's prices could not be read, empty when they could.
-        gateway:
-          description: Gateway price, only when `gateway_instance_type` was given and the quote succeeded.
-          oneOf:
-            - $ref: "#/components/schemas/GatewayQuote"
-            - type: "null"
-        gateway_error: { type: string }
 
     SizingRequest:
       type: object
@@ -2197,6 +2339,9 @@ components:
           oneOf:
             - $ref: "#/components/schemas/MachinePolicy"
             - type: "null"
+        spread_regions:
+          type: boolean
+          description: Make `combined` use at least two regions, like `WorkloadSettings.spread_regions`.
 
     Sizing:
       type: object

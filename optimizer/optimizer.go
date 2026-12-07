@@ -26,6 +26,8 @@ type Candidate struct {
 	// 每天被回收的次数
 	ReclaimsPerDay float64
 	RegionWeight   float64
+	// 云厂商给的回收风险折成的成本系数, 1 表示不加; 0 当 1
+	RiskFactor float64
 }
 
 func (c Candidate) Key() string {
@@ -43,6 +45,8 @@ type Demand struct {
 	// 每台机器留给系统的内存, 系统核固定留 1 个
 	ReservedMemoryGiB float64
 	SLAP95            time.Duration
+	// 至少分到两个地域, 一个地域整个出问题时服务还在
+	SpreadRegions bool
 }
 
 /**

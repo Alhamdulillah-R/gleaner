@@ -32,9 +32,10 @@ restarts; only the API and the control loop pause.
 
 ## 3. What follows on its own
 
-- **Managed gateways** see they run an older binary than the brain and reinstall it in
+- **Imported gateways** see they run an older binary than the brain and reinstall it in
   place through the cloud's remote command service (`gateway.updated`). Client traffic
-  through that gateway stops for about ten seconds.
+  through that gateway stops for about ten seconds. Gateways started from a config file
+  are upgraded by hand.
 - **Workers** are replaced: new workers boot from the region's image, find that its
   gleaner is not the brain's, download the brain's from their gateway, check its SHA-256
   and restart into it, which adds a second or two to boot. The old workers are drained and

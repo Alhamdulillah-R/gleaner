@@ -2,7 +2,9 @@ package alicloud
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 
 	ecs "github.com/alibabacloud-go/ecs-20140526/v7/client"
 	"github.com/alibabacloud-go/tea/dara"
@@ -13,30 +15,42 @@ import (
 var _ cloud.InstanceManager = (*Provider)(nil)
 
 /**
- * SetAutoRenew 开关包年包月实例的按月自动续费。
+ * Describe 按 ID 查实例, 一次最多查 100 台。
  */
-func (p *Provider) SetAutoRenew(ctx context.Context, region, instanceID string, renew bool) error {
+func (p *Provider) Describe(ctx context.Context, region string, ids []string) ([]cloud.Instance, error) {
 	client, err := p.ecs(region)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	req := &ecs.ModifyInstanceAutoRenewAttributeRequest{
-		RegionId:      dara.String(region),
-		InstanceId:    dara.String(instanceID),
-		RenewalStatus: dara.String("NotRenewal"),
+	var list []cloud.Instance
+	for chunk := range slices.Chunk(ids, 100) {
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.DescribeInstancesWithContext(ctx, &ecs.DescribeInstancesRequest{
+			RegionId:    dara.String(region),
+			InstanceIds: dara.String(string(raw)),
+			MaxResults:  dara.Int32(100),
+		}, &dara.RuntimeOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("alicloud: DescribeInstances %s %v: %w", region, chunk, err)
+		}
+		if resp.Body.Instances == nil {
+			continue
+		}
+		for _, item := range resp.Body.Instances.Instance {
+			inst, alive, err := toInstance(region, item)
+			if err != nil {
+				return nil, err
+			}
+			if alive {
+				list = append(list, inst)
+			}
+		}
 	}
-	if renew {
-		req.RenewalStatus = dara.String("AutoRenewal")
-		req.Duration = dara.Int32(1)
-		req.PeriodUnit = dara.String("Month")
-	}
-
-	_, err = client.ModifyInstanceAutoRenewAttributeWithContext(ctx, req, &dara.RuntimeOptions{})
-	if err != nil {
-		return fmt.Errorf("alicloud: ModifyInstanceAutoRenewAttribute %s: %w", instanceID, err)
-	}
-	return nil
+	return list, nil
 }
 
 /**

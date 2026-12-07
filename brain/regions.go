@@ -23,7 +23,7 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/wire"
 )
 
-// managed gateway 收 agent 注册的内网端口和对公网的数据面端口
+// 导入的 gateway 收 agent 注册的内网端口和对公网的数据面端口
 const (
 	gatewayPrivatePort = 17610
 	gatewayPublicPort  = 17620
@@ -33,33 +33,35 @@ const (
 const builderPlatform = "linux/amd64"
 
 /**
- * managedGateway 是 brain 买的一台包年包月 gateway, 只原地维护, 不由 brain 删除。
+ * importedGateway 是使用者自己开、从控制台导入的一台 gateway。机器归使用者管, brain 只记录、监控、原地升级 gleaner。
  */
-type managedGateway struct {
-	ID         string `json:"id"`
-	Driver     string `json:"driver"`
-	Region     string `json:"region"`
+type importedGateway struct {
+	ID     string `json:"id"`
+	Driver string `json:"driver"`
+	Region string `json:"region"`
+	// 报到时才知道
 	InstanceID string `json:"instance_id"`
-	// 开它用的镜像
-	ImageID string `json:"image_id"`
 	// 一次性注册 token 里的 nonce, 报到后清空
-	EnrollNonce string     `json:"enroll_nonce"`
-	Secret      string     `json:"secret"`
-	PrivateIP   string     `json:"private_ip"`
-	PublicIP    string     `json:"public_ip"`
-	LaunchedAt  time.Time  `json:"launched_at"`
-	EnrolledAt  *time.Time `json:"enrolled_at,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	AutoRenew   bool       `json:"auto_renew"`
+	EnrollNonce string `json:"enroll_nonce"`
+	Secret      string `json:"secret"`
+	PrivateIP   string `json:"private_ip"`
+	PublicIP    string `json:"public_ip"`
+	// 公网出方向带宽上限, 从云 API 读, 不知道时为 0
+	PublicBandwidthMbps int `json:"public_bandwidth_mbps"`
+	// 生成导入命令的时间, 沿用 managed gateway 时期的字段名, 库里的旧记录不用迁移
+	CreatedAt  time.Time  `json:"launched_at"`
+	EnrolledAt *time.Time `json:"enrolled_at,omitempty"`
 	// 上面跑的 gleaner 的 sha256
 	BinarySHA256 string `json:"binary_sha256"`
+	// 换下来的 gateway: 不再给它开 worker, 它上面的 worker 换到同地域别的 gateway
+	Draining bool `json:"draining"`
 
 	// 上次原地重装 gleaner 的时间
 	maintainedAt time.Time
 }
 
 /**
- * regionJob 是一个 managed 地域在后台准备到哪一步了。
+ * regionJob 是一个地域在后台准备网络和镜像到哪一步了。
  */
 type regionJob struct {
 	running      bool
@@ -71,15 +73,6 @@ type regionJob struct {
 	failedRecipe string
 	failedAt     time.Time
 	forceImage   bool
-	// 上次自动买 gateway 的时间, 24 小时内不再自动买第二台
-	boughtAt time.Time
-}
-
-/**
- * purchaseBlocked 判断这个地域刚自动买过 gateway, 不能再自动买。
- */
-func (j *regionJob) purchaseBlocked() bool {
-	return !j.boughtAt.IsZero() && time.Since(j.boughtAt) < 24*time.Hour
 }
 
 type binaryFile struct {
@@ -139,9 +132,9 @@ func (b *Brain) imageRecipe(driver string) (version string, script string, err e
 }
 
 /**
- * nodeInstallScript 下载 brain 发的 gleaner 并装成 gleaner-node 服务, 做镜像和原地升级 gateway 共用。
+ * binaryInstallScript 下载 brain 发的 gleaner 装到 /usr/local/bin, 做镜像、导入和原地升级 gateway 共用。
  */
-func (b *Brain) nodeInstallScript(driver string) (string, error) {
+func (b *Brain) binaryInstallScript() (string, error) {
 	if b.cfg.PublicURL == "" {
 		return "", fmt.Errorf("public_url is not set in the brain config, new instances cannot reach the brain")
 	}
@@ -156,9 +149,24 @@ func (b *Brain) nodeInstallScript(driver string) (string, error) {
 	fmt.Fprintf(&sb, "curl -fsSk --retry 5 --retry-delay 3 -o /usr/local/bin/gleaner.download %s/internal/v1/binaries/%s\n", b.cfg.PublicURL, builderPlatform)
 	fmt.Fprintf(&sb, "echo '%s  /usr/local/bin/gleaner.download' | sha256sum -c -\n", bin.sha256)
 	sb.WriteString("install -m 755 /usr/local/bin/gleaner.download /usr/local/bin/gleaner\nrm /usr/local/bin/gleaner.download\n\n")
+	return sb.String(), nil
+}
+
+/**
+ * nodeInstallScript 装 gleaner 并装成 worker 镜像的开机服务 gleaner-node。
+ */
+func (b *Brain) nodeInstallScript(driver string) (string, error) {
+	install, err := b.binaryInstallScript()
+	if err != nil {
+		return "", err
+	}
+
+	sb := strings.Builder{}
+	sb.WriteString(install)
 	sb.WriteString("mkdir -p /var/lib/gleaner\n")
 	sb.WriteString("cat > /etc/systemd/system/gleaner-node.service <<'UNIT'\n")
 	sb.WriteString("[Unit]\nDescription=Gleaner node\nAfter=network-online.target\nWants=network-online.target\n\n")
+	// 镜像版本是这段脚本的哈希, 改一个字都会让所有地域重做镜像
 	fmt.Fprintf(&sb, "[Service]\nExecStart=/usr/local/bin/gleaner node -driver %s -state-dir /var/lib/gleaner\nRestart=on-failure\nRestartSec=2\n\n", driver)
 	sb.WriteString("[Install]\nWantedBy=multi-user.target\nUNIT\n")
 	sb.WriteString("systemctl daemon-reload\nsystemctl enable gleaner-node\n")
@@ -174,11 +182,11 @@ func recipeOf(version string) string {
 }
 
 /**
- * provisionRegions 给还没准备好的 managed 地域各起一个后台任务。
+ * provisionRegions 给网络或镜像还没准备好的地域各起一个后台任务。
  */
 func (b *Brain) provisionRegions(ctx context.Context) {
 	b.mu.Lock()
-	// 能建网络和做镜像的 driver, external 地域也由 brain 做镜像, 只是不开 gateway
+	// 能建网络和做镜像的 driver
 	managed := b.managedDrivers()
 	var start []RegionSettings
 	for _, r := range b.settings.Regions {
@@ -202,7 +210,7 @@ func (b *Brain) provisionRegions(ctx context.Context) {
 }
 
 /**
- * regionReady 判断地域的网络、镜像和 gateway 是不是都到位了, 调用方要持有 mu。
+ * regionReady 判断地域的网络和镜像是不是都到位了, 调用方要持有 mu。
  */
 func (b *Brain) regionReady(r RegionSettings, j *regionJob) bool {
 	if !j.networkReady || j.forceImage {
@@ -222,24 +230,11 @@ func (b *Brain) regionReady(r RegionSettings, j *regionJob) bool {
 		}
 		return false
 	}
-	if r.Gateway.Mode != "managed" || b.managedGatewayOf(r.Driver, r.Region) != nil {
-		return true
-	}
-	// 不许自动买时只让任务跑一次, 把原因报出来
-	return j.purchaseBlocked() && j.lastError != ""
-}
-
-func (b *Brain) managedGatewayOf(driver, region string) *managedGateway {
-	for _, g := range b.managed {
-		if g.Driver == driver && g.Region == region {
-			return g
-		}
-	}
-	return nil
+	return true
 }
 
 /**
- * provisionRegion 依次建网络、做镜像、开 gateway, 哪一步失败就停在那里并告警。
+ * provisionRegion 依次建网络、做镜像, 哪一步失败就停在那里并告警。
  */
 func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 	rk := optimizer.RegionKey(r.Driver, r.Region)
@@ -295,13 +290,9 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 		setStage("Creating the network.")
 		started := time.Now()
 
-		var ports []int
-		if r.Gateway.Mode == "managed" {
-			ports = []int{gatewayPublicPort}
-		}
-
+		// 导入的 gateway 开在同一个安全组里, 数据面端口对公网开放
 		var err error
-		zones, err = provisioner.EnsureNetwork(ctx, r.Region, ports)
+		zones, err = provisioner.EnsureNetwork(ctx, r.Region, []int{gatewayPublicPort})
 		if err != nil {
 			fail("network", err)
 			return
@@ -329,7 +320,6 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 		return
 	}
 
-	imageID := img.ImageID
 	if !haveImage || recipeOf(img.Version) != recipe || force {
 		setStage("Building the image.")
 		started := time.Now()
@@ -370,8 +360,6 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 			fail("image", err)
 			return
 		}
-		imageID = built
-
 		b.mu.Lock()
 		j.forceImage = false
 		j.failedRecipe = ""
@@ -390,24 +378,6 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 		b.mu.Unlock()
 		if err != nil {
 			fail("image", err)
-			return
-		}
-	}
-
-	b.mu.Lock()
-	have := b.managedGatewayOf(r.Driver, r.Region) != nil
-	blocked := j.purchaseBlocked()
-	boughtAt := j.boughtAt
-	b.mu.Unlock()
-	if r.Gateway.Mode == "managed" && !have && blocked {
-		fail("gateway", fmt.Errorf("a gateway bought at %s is gone; not buying another one within 24 hours, check the instance in the cloud console", boughtAt.UTC().Format(time.RFC3339)))
-		return
-	}
-	if r.Gateway.Mode == "managed" && !have {
-		setStage("Buying the gateway.")
-		err := b.launchGateway(ctx, r, imageID, zones)
-		if err != nil {
-			fail("gateway", err)
 			return
 		}
 	}
@@ -442,144 +412,42 @@ func (b *Brain) installImage(ctx context.Context, driver, region, imageID, versi
 }
 
 /**
- * launchGateway 用地域镜像买一台包年包月 gateway, 可用区按顺序试到买成为止。
+ * syncGateways 按实例 ID 向云查导入的 gateway, 更新地址和带宽上限, 忘掉实例已经没了的和过期没用的导入命令,
+ * 再把 gleaner 比 brain 旧的原地升级。
  */
-func (b *Brain) launchGateway(ctx context.Context, r RegionSettings, imageID string, zones []string) error {
-	// 旧版本存下来的设置可能没有这个字段, 0 会被 driver 当成 spot
-	if r.Gateway.PeriodMonths < 1 {
-		return fmt.Errorf("gateway.period_months of %s/%s is not set, save the region settings again", r.Driver, r.Region)
+func (b *Brain) syncGateways(ctx context.Context) {
+	type regionIDs struct {
+		driver, region string
+		ids            []string
 	}
 
-	// 云上已有没记录的 gateway 时不买, 免得同一个地域买两台
-	live, err := b.providers[r.Driver].List(ctx, []string{r.Region}, map[string]string{"gleaner-gateway": b.cfg.Name})
-	if err != nil {
-		return err
-	}
 	b.mu.Lock()
-	var unknown []string
-	for _, ci := range live {
-		known := false
-		for _, g := range b.managed {
-			if g.InstanceID == ci.ID {
-				known = true
+	now := time.Now().UTC()
+	byRegion := map[string]*regionIDs{}
+	for _, g := range b.imported {
+		if g.EnrolledAt == nil {
+			if now.Sub(g.CreatedAt) > importTokenTTL {
+				b.forgetGateway(ctx, g, "its install command expired before the gateway enrolled")
 			}
-		}
-		if !known {
-			unknown = append(unknown, ci.ID)
-		}
-	}
-	bin := b.binaries[builderPlatform]
-	b.mu.Unlock()
-	if len(unknown) > 0 {
-		return fmt.Errorf("found gateway instances the brain has no record of: %v; release them or let them expire before the brain buys a new one", unknown)
-	}
-
-	fingerprint := ""
-	if b.cfg.TLS != nil {
-		var err error
-		fingerprint, err = certs.FileFingerprint(b.cfg.TLS.CertFile)
-		if err != nil {
-			return err
-		}
-	}
-
-	token := wire.NewToken(b.cfg.GatewaySecret)
-	nonce, _ := wire.VerifyToken(b.cfg.GatewaySecret, token)
-	userData, err := json.Marshal(wire.GatewayUserData{
-		Role:            wire.RoleGateway,
-		Brain:           b.cfg.PublicURL,
-		BrainCertSHA256: fingerprint,
-		EnrollToken:     token,
-	})
-	if err != nil {
-		return err
-	}
-
-	id := r.Region + "-" + strings.ToLower(rand.Text()[:6])
-	var errs []string
-	for _, zone := range zones {
-		inst, err := b.providers[r.Driver].Launch(ctx, cloud.LaunchSpec{
-			Region:              r.Region,
-			Zone:                zone,
-			InstanceType:        r.Gateway.InstanceType,
-			Image:               imageID,
-			UserData:            string(userData),
-			SubscriptionMonths:  r.Gateway.PeriodMonths,
-			PublicBandwidthMbps: r.Gateway.PublicBandwidthMbps,
-			Tags: map[string]string{
-				"gleaner-gateway":    b.cfg.Name,
-				"gleaner-gateway-id": id,
-			},
-		})
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", zone, err))
 			continue
 		}
-
-		g := &managedGateway{
-			ID:           id,
-			Driver:       r.Driver,
-			Region:       r.Region,
-			InstanceID:   inst.ID,
-			ImageID:      imageID,
-			EnrollNonce:  nonce,
-			LaunchedAt:   time.Now().UTC(),
-			AutoRenew:    true,
-			BinarySHA256: bin.sha256,
+		rk := optimizer.RegionKey(g.Driver, g.Region)
+		if byRegion[rk] == nil {
+			byRegion[rk] = &regionIDs{driver: g.Driver, region: g.Region}
 		}
-
-		b.mu.Lock()
-		defer b.mu.Unlock()
-
-		b.job(optimizer.RegionKey(r.Driver, r.Region)).boughtAt = time.Now()
-		b.managed[id] = g
-		err = b.store.saveManagedGateway(ctx, *g)
-		if err != nil {
-			return err
-		}
-		b.emit(Event{
-			Type:      "gateway.launched",
-			Region:    r.Region,
-			GatewayID: id,
-			Message:   fmt.Sprintf("Bought gateway %s on %s (%s, %d months, renewed monthly) in %s.", id, inst.ID, r.Gateway.InstanceType, r.Gateway.PeriodMonths, zone),
-			Data:      mustJSON(map[string]any{"instance_id": inst.ID, "zone": zone, "period_months": r.Gateway.PeriodMonths}),
-		})
-		return nil
-	}
-	return fmt.Errorf("no zone could launch %s: %s", r.Gateway.InstanceType, strings.Join(errs, "; "))
-}
-
-/**
- * gatewayTask 是一次要对 gateway 做的维护。
- */
-type gatewayTask struct {
-	g *managedGateway
-	// 重装 gleaner 并重启
-	reinstall bool
-	reason    string
-	// 要改成的自动续费状态, nil 表示不改
-	renew *bool
-}
-
-/**
- * syncManagedGateways 更新 managed gateway 的地址和到期时间, 忘掉已经到期没了的, 再做原地维护和续费调整。
- */
-func (b *Brain) syncManagedGateways(ctx context.Context) {
-	b.mu.Lock()
-	byDriver := map[string]map[string]bool{}
-	for _, g := range b.managed {
-		if byDriver[g.Driver] == nil {
-			byDriver[g.Driver] = map[string]bool{}
-		}
-		byDriver[g.Driver][g.Region] = true
+		byRegion[rk].ids = append(byRegion[rk].ids, g.InstanceID)
 	}
 	b.mu.Unlock()
 
-	for driver, regionSet := range byDriver {
-		regions := slices.Sorted(maps.Keys(regionSet))
-		live, err := b.providers[driver].List(ctx, regions, map[string]string{"gleaner-gateway": b.cfg.Name})
+	for _, rk := range slices.Sorted(maps.Keys(byRegion)) {
+		r := byRegion[rk]
+		manager, ok := b.providers[r.driver].(cloud.InstanceManager)
+		if !ok {
+			continue
+		}
+		live, err := manager.Describe(ctx, r.region, r.ids)
 		if err != nil {
-			log.Printf("[Warning] brain: list gateways of %s: %v", driver, err)
+			log.Printf("[Warning] brain: describe gateways in %s: %v", rk, err)
 			continue
 		}
 
@@ -589,131 +457,97 @@ func (b *Brain) syncManagedGateways(ctx context.Context) {
 		}
 
 		b.mu.Lock()
-		var tasks []gatewayTask
-		now := time.Now().UTC()
+		var upgrade []*importedGateway
 		current := b.binaries[builderPlatform].sha256
-		for _, g := range b.managed {
-			if g.Driver != driver {
+		for _, g := range b.imported {
+			if g.Driver != r.driver || g.Region != r.region || g.EnrolledAt == nil {
 				continue
 			}
 
 			ci, alive := byInstance[g.InstanceID]
 			if !alive {
-				if now.Sub(g.LaunchedAt) > 2*time.Minute {
-					b.forgetGateway(ctx, g, "its instance is gone, it expired or was released by hand")
-				}
+				b.forgetGateway(ctx, g, "its instance is gone, it was released or expired")
 				continue
 			}
 
-			changed := ci.PrivateIP != g.PrivateIP || ci.PublicIP != g.PublicIP
-			changed = changed || !equalTime(ci.ExpiresAt, g.ExpiresAt)
-			if changed {
+			if ci.PrivateIP != g.PrivateIP || ci.PublicIP != g.PublicIP || ci.PublicBandwidthMbps != g.PublicBandwidthMbps {
 				g.PrivateIP = ci.PrivateIP
 				g.PublicIP = ci.PublicIP
-				g.ExpiresAt = ci.ExpiresAt
-				err = b.store.saveManagedGateway(ctx, *g)
+				g.PublicBandwidthMbps = ci.PublicBandwidthMbps
+				err = b.store.saveGateway(ctx, *g)
 				if err != nil {
 					log.Printf("[Error] brain: %v", err)
 				}
 			}
 
-			task := gatewayTask{g: g}
-			wanted := b.gatewayWanted(g)
-			if g.ExpiresAt != nil && wanted != g.AutoRenew {
-				task.renew = &wanted
-			}
-
-			stuck := g.EnrolledAt == nil && now.Sub(g.LaunchedAt) > 10*time.Minute
-			outdated := g.EnrolledAt != nil && g.BinarySHA256 != current
-			if wanted && (stuck || outdated) && now.Sub(g.maintainedAt) > 10*time.Minute {
-				task.reinstall = true
-				task.reason = "its gleaner is older than the brain's"
-				if stuck {
-					task.reason = "it did not enroll within 10 minutes"
-				}
+			if g.BinarySHA256 != current && now.Sub(g.maintainedAt) > 10*time.Minute {
 				g.maintainedAt = now
-			}
-
-			if task.renew != nil || task.reinstall {
-				tasks = append(tasks, task)
+				upgrade = append(upgrade, g)
 			}
 		}
 		b.mu.Unlock()
 
-		for _, task := range tasks {
-			if task.renew != nil {
-				b.setGatewayRenewal(ctx, task.g, *task.renew)
-			}
-			if task.reinstall {
-				b.reinstallGateway(ctx, task.g, task.reason)
-			}
+		for _, g := range upgrade {
+			b.reinstallGateway(ctx, g, "its gleaner is older than the brain's")
 		}
 	}
 }
 
-func equalTime(x, y *time.Time) bool {
-	if x == nil || y == nil {
-		return x == y
+/**
+ * gatewayServiceScript 装 gleaner 并把它装成 gleaner-gateway 服务: 没有 join.json 时按 join 写一份,
+ * 导入和原地升级共用。join.EnrollToken 为空时只用来给 managed 时期的 gateway 补 join.json, 那时身份已经在了。
+ */
+func (b *Brain) gatewayServiceScript(join wire.GatewayJoin) (string, error) {
+	install, err := b.binaryInstallScript()
+	if err != nil {
+		return "", err
 	}
-	return x.Equal(*y)
+	raw, err := json.Marshal(join)
+	if err != nil {
+		return "", err
+	}
+
+	sb := strings.Builder{}
+	sb.WriteString(install)
+	sb.WriteString("mkdir -p /var/lib/gleaner\nchmod 700 /var/lib/gleaner\n")
+	sb.WriteString("if [ ! -f /var/lib/gleaner/join.json ]; then\n")
+	fmt.Fprintf(&sb, "cat > /var/lib/gleaner/join.json <<'JOIN'\n%s\nJOIN\n", raw)
+	sb.WriteString("chmod 600 /var/lib/gleaner/join.json\nfi\n\n")
+	// managed 时期 brain 开的 gateway 由 gleaner-node 按 UserData 跑, 换成 gleaner-gateway
+	sb.WriteString("if [ -f /etc/systemd/system/gleaner-node.service ]; then\nsystemctl disable --now gleaner-node\nrm /etc/systemd/system/gleaner-node.service\nfi\n")
+	sb.WriteString("cat > /etc/systemd/system/gleaner-gateway.service <<'UNIT'\n")
+	sb.WriteString("[Unit]\nDescription=Gleaner gateway\nAfter=network-online.target\nWants=network-online.target\n\n")
+	sb.WriteString("[Service]\nExecStart=/usr/local/bin/gleaner gateway -state-dir /var/lib/gleaner\nRestart=on-failure\nRestartSec=2\nLimitNOFILE=1048576\n\n")
+	sb.WriteString("[Install]\nWantedBy=multi-user.target\nUNIT\n")
+	sb.WriteString("systemctl daemon-reload\nsystemctl enable gleaner-gateway\nsystemctl restart gleaner-gateway\n")
+	return sb.String(), nil
 }
 
 /**
- * setGatewayRenewal 开关 gateway 的自动续费: 地域不再需要它时关掉, 到期自然释放; 又需要时打开。
+ * gatewayJoin 是写进安装脚本的报到信息。
  */
-func (b *Brain) setGatewayRenewal(ctx context.Context, g *managedGateway, renew bool) {
-	manager := b.providers[g.Driver].(cloud.InstanceManager)
-	err := manager.SetAutoRenew(ctx, g.Region, g.InstanceID, renew)
-	if err != nil {
-		log.Printf("[Warning] brain: set auto-renew of gateway %s to %v: %v", g.ID, renew, err)
-		return
+func (b *Brain) gatewayJoin(driver, token string) (wire.GatewayJoin, error) {
+	join := wire.GatewayJoin{Brain: b.cfg.PublicURL, Driver: driver, EnrollToken: token}
+	if b.cfg.TLS != nil {
+		fingerprint, err := certs.FileFingerprint(b.cfg.TLS.CertFile)
+		if err != nil {
+			return join, err
+		}
+		join.BrainCertSHA256 = fingerprint
 	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	g.AutoRenew = renew
-	err = b.store.saveManagedGateway(ctx, *g)
-	if err != nil {
-		log.Printf("[Error] brain: %v", err)
-	}
-
-	expires := g.ExpiresAt.UTC().Format(time.RFC3339)
-	if renew {
-		b.clearAlert("gateway-expiring:" + g.ID)
-		b.emit(Event{
-			Type:      "gateway.renewal_changed",
-			Region:    g.Region,
-			GatewayID: g.ID,
-			Message:   fmt.Sprintf("Gateway %s is needed again, monthly auto-renew is back on (paid until %s).", g.ID, expires),
-			Data:      mustJSON(map[string]any{"auto_renew": true, "expires_at": g.ExpiresAt}),
-		})
-		return
-	}
-
-	message := fmt.Sprintf("Gateway %s (%s) is no longer needed, auto-renew is off and it is released when it expires at %s.", g.ID, g.InstanceID, expires)
-	b.raiseAlert(Alert{
-		ID:       "gateway-expiring:" + g.ID,
-		Severity: "warning",
-		Kind:     "gateway_expiring",
-		Message:  message,
-	})
-	b.emit(Event{
-		Type:      "gateway.renewal_changed",
-		Severity:  "warning",
-		Region:    g.Region,
-		GatewayID: g.ID,
-		Message:   message,
-		Data:      mustJSON(map[string]any{"auto_renew": false, "expires_at": g.ExpiresAt}),
-	})
+	return join, nil
 }
 
 /**
- * reinstallGateway 原地重装 brain 发的 gleaner 并重启 gateway, 用来升级和修复, 机器和 IP 不变。
+ * reinstallGateway 原地重装 brain 发的 gleaner 并重启 gateway, 用来升级, 机器和 IP 不变。
  */
-func (b *Brain) reinstallGateway(ctx context.Context, g *managedGateway, reason string) {
+func (b *Brain) reinstallGateway(ctx context.Context, g *importedGateway, reason string) {
 	b.mu.Lock()
-	install, err := b.nodeInstallScript(g.Driver)
+	join, err := b.gatewayJoin(g.Driver, "")
+	script := ""
+	if err == nil {
+		script, err = b.gatewayServiceScript(join)
+	}
 	sha := b.binaries[builderPlatform].sha256
 	b.mu.Unlock()
 	if err != nil {
@@ -723,7 +557,7 @@ func (b *Brain) reinstallGateway(ctx context.Context, g *managedGateway, reason 
 
 	manager := b.providers[g.Driver].(cloud.InstanceManager)
 	started := time.Now()
-	_, err = manager.RunScript(ctx, g.Region, g.InstanceID, install+"systemctl restart gleaner-node\n")
+	_, err = manager.RunScript(ctx, g.Region, g.InstanceID, script)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -748,7 +582,7 @@ func (b *Brain) reinstallGateway(ctx context.Context, g *managedGateway, reason 
 	}
 
 	g.BinarySHA256 = sha
-	err = b.store.saveManagedGateway(ctx, *g)
+	err = b.store.saveGateway(ctx, *g)
 	if err != nil {
 		log.Printf("[Error] brain: %v", err)
 	}
@@ -809,7 +643,7 @@ func (b *Brain) pruneImages(ctx context.Context) {
 }
 
 /**
- * imageInUse 判断镜像还是地域的当前镜像, 或者还有实例、gateway 是用它开的, 调用方要持有 mu。
+ * imageInUse 判断镜像还是地域的当前镜像, 或者还有实例是用它开的, 调用方要持有 mu。
  */
 func (b *Brain) imageInUse(img ImageSettings) bool {
 	current, ok := imageSettings(b.settings, img.Driver, img.Region)
@@ -821,39 +655,17 @@ func (b *Brain) imageInUse(img ImageSettings) bool {
 			return true
 		}
 	}
-	for _, g := range b.managed {
-		if g.ImageID == img.ImageID {
-			return true
-		}
-	}
 	return false
 }
 
 /**
- * gatewayWanted 判断地域还要不要这台 gateway: 地域停用或改成 external 后, 实例都走了才算不要, 调用方要持有 mu。
+ * forgetGateway 删掉 gateway 的记录和心跳状态, 调用方要持有 mu。
  */
-func (b *Brain) gatewayWanted(g *managedGateway) bool {
-	for _, r := range b.settings.Regions {
-		if r.Driver == g.Driver && r.Region == g.Region && r.Enabled && r.Gateway.Mode == "managed" {
-			return true
-		}
-	}
-	for _, t := range b.instances {
-		if t.Driver == g.Driver && t.Region == g.Region {
-			return true
-		}
-	}
-	return false
-}
-
-/**
- * forgetGateway 删掉已经没了的 gateway 的记录和心跳状态, 调用方要持有 mu。
- */
-func (b *Brain) forgetGateway(ctx context.Context, g *managedGateway, reason string) {
-	delete(b.managed, g.ID)
+func (b *Brain) forgetGateway(ctx context.Context, g *importedGateway, reason string) {
+	delete(b.imported, g.ID)
 	delete(b.gateways, g.ID)
-	b.clearAlert("gateway-expiring:" + g.ID)
 	b.clearAlert("gateway-maintenance:" + g.ID)
+	b.clearGatewayAlerts(g.ID)
 
 	// worker 的启动数据里写死了这台 gateway 的地址, 换了 gateway 就连不上, 下一轮释放后按计划重开
 	for _, t := range b.instances {
@@ -862,26 +674,26 @@ func (b *Brain) forgetGateway(ctx context.Context, g *managedGateway, reason str
 		}
 	}
 
-	err := b.store.deleteManagedGateway(ctx, g.ID)
+	err := b.store.deleteGateway(ctx, g.ID)
 	if err != nil {
 		log.Printf("[Error] brain: %v", err)
 	}
 
 	b.emit(Event{
-		Type:      "gateway.released",
+		Type:      "gateway.removed",
 		Severity:  "warning",
 		Region:    g.Region,
 		GatewayID: g.ID,
-		Message:   fmt.Sprintf("Gateway %s (%s) is gone: %s.", g.ID, g.InstanceID, reason),
+		Message:   fmt.Sprintf("Gateway %s (%s) is removed: %s.", g.ID, g.InstanceID, reason),
 		Data:      mustJSON(map[string]string{"instance_id": g.InstanceID, "reason": reason}),
 	})
 }
 
 /**
- * gatewaySecret 是这台 gateway 校验 worker token 用的密钥, 自己部署的 gateway 用共享密钥, 调用方要持有 mu。
+ * gatewaySecret 是这台 gateway 校验 worker token 用的密钥, 配置文件起的 gateway 用共享密钥, 调用方要持有 mu。
  */
 func (b *Brain) gatewaySecret(id string) string {
-	g, ok := b.managed[id]
+	g, ok := b.imported[id]
 	if ok && g.Secret != "" {
 		return g.Secret
 	}
@@ -889,7 +701,57 @@ func (b *Brain) gatewaySecret(id string) string {
 }
 
 /**
- * enrollGateway 用一次性 token 给 brain 开出来的 gateway 发身份和密钥。
+ * importGateway 生成一台待导入的 gateway 和它的安装脚本, 使用者在自己开的机器上以 root 跑这个脚本。
+ */
+func (b *Brain) importGateway(ctx context.Context, driver, region string) (GatewayImport, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	token := wire.NewToken(b.cfg.GatewaySecret)
+	nonce, _ := wire.VerifyToken(b.cfg.GatewaySecret, token)
+	join, err := b.gatewayJoin(driver, token)
+	if err != nil {
+		return GatewayImport{}, err
+	}
+	script, err := b.gatewayServiceScript(join)
+	if err != nil {
+		return GatewayImport{}, err
+	}
+
+	g := &importedGateway{
+		ID:          region + "-" + strings.ToLower(rand.Text()[:6]),
+		Driver:      driver,
+		Region:      region,
+		EnrollNonce: nonce,
+		CreatedAt:   time.Now().UTC(),
+	}
+	err = b.store.saveGateway(ctx, *g)
+	if err != nil {
+		return GatewayImport{}, err
+	}
+	b.imported[g.ID] = g
+
+	b.emit(Event{
+		Type:      "gateway.import_created",
+		Region:    region,
+		GatewayID: g.ID,
+		Message:   fmt.Sprintf("Created the install command for gateway %s in %s/%s, valid for %s.", g.ID, driver, region, importTokenTTL),
+	})
+
+	out := GatewayImport{
+		ID:            g.ID,
+		Driver:        driver,
+		Region:        region,
+		InstallScript: "#!/bin/bash\n" + script,
+		ExpiresAt:     g.CreatedAt.Add(importTokenTTL),
+		PublicPort:    gatewayPublicPort,
+		PrivatePort:   gatewayPrivatePort,
+	}
+	return out, nil
+}
+
+/**
+ * enrollGateway 用一次性 token 给导入的 gateway 发身份和密钥, 地址和带宽从云 API 读。
  */
 func (b *Brain) enrollGateway(ctx context.Context, req wire.EnrollRequest) (wire.EnrollResponse, int, error) {
 	nonce, ok := wire.VerifyToken(b.cfg.GatewaySecret, req.EnrollToken)
@@ -898,30 +760,59 @@ func (b *Brain) enrollGateway(ctx context.Context, req wire.EnrollRequest) (wire
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	var g *managedGateway
-	for _, candidate := range b.managed {
+	var g *importedGateway
+	for _, candidate := range b.imported {
 		if candidate.EnrollNonce != "" && candidate.EnrollNonce == nonce {
 			g = candidate
 		}
 	}
+	b.mu.Unlock()
 	if g == nil {
-		return wire.EnrollResponse{}, 401, fmt.Errorf("enroll token is unknown or already used")
+		return wire.EnrollResponse{}, 401, fmt.Errorf("enroll token is unknown, already used or expired")
 	}
-	if g.InstanceID != req.InstanceID {
-		return wire.EnrollResponse{}, 403, fmt.Errorf("enroll token belongs to another instance")
+
+	manager, ok := b.providers[g.Driver].(cloud.InstanceManager)
+	if !ok {
+		return wire.EnrollResponse{}, 403, fmt.Errorf("driver %s cannot look up instances", g.Driver)
 	}
-	// 地址要等下一轮同步才知道, gateway 会重试
-	if g.PrivateIP == "" || g.PublicIP == "" {
-		return wire.EnrollResponse{}, 503, fmt.Errorf("addresses of %s are not known yet", g.InstanceID)
+	live, err := manager.Describe(ctx, g.Region, []string{req.InstanceID})
+	if err != nil {
+		return wire.EnrollResponse{}, 503, err
+	}
+	if len(live) == 0 {
+		return wire.EnrollResponse{}, 403, fmt.Errorf("instance %s is not in %s/%s, import it into the region it runs in", req.InstanceID, g.Driver, g.Region)
+	}
+	ci := live[0]
+	if ci.PublicIP == "" {
+		return wire.EnrollResponse{}, 403, fmt.Errorf("instance %s has no public IP, clients could not reach it", req.InstanceID)
+	}
+	if ci.PrivateIP != req.PrivateIP {
+		return wire.EnrollResponse{}, 403, fmt.Errorf("instance %s reports private IP %s but the cloud says %s", req.InstanceID, req.PrivateIP, ci.PrivateIP)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// 查云的时候可能已经被别的请求用掉了
+	if g.EnrollNonce != nonce {
+		return wire.EnrollResponse{}, 401, fmt.Errorf("enroll token is already used")
+	}
+	for _, other := range b.imported {
+		if other.ID != g.ID && other.InstanceID == ci.ID {
+			return wire.EnrollResponse{}, 403, fmt.Errorf("instance %s is already gateway %s, remove that one first", ci.ID, other.ID)
+		}
 	}
 
 	now := time.Now().UTC()
+	g.InstanceID = ci.ID
+	g.PrivateIP = ci.PrivateIP
+	g.PublicIP = ci.PublicIP
+	g.PublicBandwidthMbps = ci.PublicBandwidthMbps
 	g.Secret = rand.Text()
 	g.EnrollNonce = ""
 	g.EnrolledAt = &now
-	err := b.store.saveManagedGateway(ctx, *g)
+	g.BinarySHA256 = b.binaries[builderPlatform].sha256
+	err = b.store.saveGateway(ctx, *g)
 	if err != nil {
 		return wire.EnrollResponse{}, 500, err
 	}
@@ -930,7 +821,8 @@ func (b *Brain) enrollGateway(ctx context.Context, req wire.EnrollRequest) (wire
 		Type:      "gateway.enrolled",
 		Region:    g.Region,
 		GatewayID: g.ID,
-		Message:   fmt.Sprintf("Gateway %s enrolled %s after launch.", g.ID, now.Sub(g.LaunchedAt).Round(time.Second)),
+		Message:   fmt.Sprintf("Gateway %s enrolled on %s (%s, public bandwidth %d Mbps).", g.ID, ci.ID, ci.InstanceType, ci.PublicBandwidthMbps),
+		Data:      mustJSON(map[string]any{"instance_id": ci.ID, "instance_type": ci.InstanceType, "public_bandwidth_mbps": ci.PublicBandwidthMbps}),
 	})
 
 	resp := wire.EnrollResponse{
@@ -947,12 +839,33 @@ func (b *Brain) enrollGateway(ctx context.Context, req wire.EnrollRequest) (wire
 /**
  * regionViews 是每个地域准备到哪一步, 给控制台看。
  */
-func (b *Brain) regionViews() []RegionStatus {
+func (b *Brain) regionViews(ctx context.Context) []RegionStatus {
+	b.mu.Lock()
+	regions := slices.Clone(b.settings.Regions)
+	b.mu.Unlock()
+
+	// 网络要问云, 不能拿着锁
+	networks := map[string]*RegionNetwork{}
+	for _, r := range regions {
+		provisioner, ok := b.providers[r.Driver].(cloud.NetworkProvisioner)
+		if !ok {
+			continue
+		}
+		n, found, err := provisioner.NetworkOf(ctx, r.Region)
+		if err != nil {
+			log.Printf("[Warning] brain: network of %s/%s: %v", r.Driver, r.Region, err)
+			continue
+		}
+		if found {
+			networks[optimizer.RegionKey(r.Driver, r.Region)] = &RegionNetwork{SecurityGroupID: n.SecurityGroupID, Subnets: n.Subnets}
+		}
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	views := []RegionStatus{}
-	for _, r := range b.settings.Regions {
+	for _, r := range regions {
 		rk := optimizer.RegionKey(r.Driver, r.Region)
 		j := b.job(rk)
 
@@ -960,38 +873,35 @@ func (b *Brain) regionViews() []RegionStatus {
 			Driver:       r.Driver,
 			Region:       r.Region,
 			Enabled:      r.Enabled,
-			GatewayMode:  r.Gateway.Mode,
 			Provisioning: j.running,
 			Stage:        j.stage,
 			LastError:    j.lastError,
-			NetworkReady: j.networkReady || r.Gateway.Mode == "external",
+			NetworkReady: j.networkReady,
+			Network:      networks[rk],
+			Gateways:     []string{},
 		}
 
 		img, ok := imageSettings(b.settings, r.Driver, r.Region)
 		if ok {
-			v.Image = &RegionImage{ImageID: img.ImageID, Version: img.Version}
-			if r.Gateway.Mode == "managed" {
-				recipe, _, err := b.imageRecipe(r.Driver)
-				v.Image.Current = err == nil && recipe == recipeOf(img.Version)
-			} else {
-				v.Image.Current = true
+			recipe, _, err := b.imageRecipe(r.Driver)
+			v.Image = &RegionImage{
+				ImageID: img.ImageID,
+				Version: img.Version,
+				Current: err == nil && recipe == recipeOf(img.Version),
 			}
 		}
 
-		g := b.managedGatewayOf(r.Driver, r.Region)
-		if g != nil {
-			v.ManagedGateway = &RegionGatewayInstance{
-				ID:         g.ID,
-				InstanceID: g.InstanceID,
-				PublicIP:   g.PublicIP,
-				PrivateIP:  g.PrivateIP,
-				LaunchedAt: g.LaunchedAt,
-				EnrolledAt: g.EnrolledAt,
-				ExpiresAt:  g.ExpiresAt,
-				AutoRenew:  g.AutoRenew,
-				UpToDate:   g.BinarySHA256 == b.binaries[builderPlatform].sha256,
+		for _, gw := range b.gateways {
+			if gw.Driver == r.Driver && gw.Region == r.Region {
+				v.Gateways = append(v.Gateways, gw.ID)
 			}
 		}
+		for _, g := range b.imported {
+			if g.Driver == r.Driver && g.Region == r.Region && !slices.Contains(v.Gateways, g.ID) {
+				v.Gateways = append(v.Gateways, g.ID)
+			}
+		}
+		slices.Sort(v.Gateways)
 
 		views = append(views, v)
 	}

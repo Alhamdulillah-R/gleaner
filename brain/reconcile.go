@@ -54,7 +54,7 @@ type groupKey struct {
  */
 func (b *Brain) reconcile(ctx context.Context) {
 	b.syncProviders(ctx)
-	b.syncManagedGateways(ctx)
+	b.syncGateways(ctx)
 	b.provisionRegions(ctx)
 	b.pruneImages(ctx)
 
@@ -486,6 +486,8 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		}
 	}
 
+	b.announceDrained()
+
 	for id := range b.alerts {
 		transient := id == "budget:day" || id == "budget:hour" || strings.HasPrefix(id, "nogw:")
 		if transient && !raised[id] {
@@ -747,7 +749,8 @@ func (b *Brain) upToDate(s Settings, t *tracked) bool {
  */
 func (b *Brain) imageCurrent(s Settings, t *tracked) bool {
 	img, _ := imageSettings(s, t.Driver, t.Region)
-	return t.ImageVersion == img.Version && t.Gleaner == b.binaries[builderPlatform].sha256
+	// 换下来的 gateway 上的实例也算旧的, 新的开到别的 gateway 上 ready 了再撤
+	return t.ImageVersion == img.Version && t.Gleaner == b.binaries[builderPlatform].sha256 && !b.draining[t.GatewayID]
 }
 
 /**
@@ -840,15 +843,20 @@ func (b *Brain) failDeploy(t *tracked, revision, message string) {
 }
 
 /**
- * onlineGateway 找某个地域在线的 gateway, 调用方要持有 mu。
+ * onlineGateway 找某个地域在线、没在换下的 gateway, 调用方要持有 mu。
  */
 func (b *Brain) onlineGateway(driver, region string) *gatewayState {
+	var best *gatewayState
 	for _, gw := range b.gateways {
-		if gw.Status == "online" && gw.Driver == driver && gw.Region == region {
-			return gw
+		if gw.Status != "online" || gw.Driver != driver || gw.Region != region || b.draining[gw.ID] {
+			continue
+		}
+		// 一个地域有几台时开给 worker 最少的那台
+		if best == nil || len(gw.workers) < len(best.workers) || (len(gw.workers) == len(best.workers) && gw.ID < best.ID) {
+			best = gw
 		}
 	}
-	return nil
+	return best
 }
 
 /**
@@ -872,7 +880,7 @@ func (b *Brain) launchOfferings(s Settings, driver, region string) []cloud.Offer
 }
 
 /**
- * cheapestOffering 找某个机型在地域里能开的最便宜的可用区报价, 调用方要持有 mu。
+ * cheapestOffering 找某个机型在地域里能开、算上风险最便宜的可用区报价, 调用方要持有 mu。
  */
 func (b *Brain) cheapestOffering(s Settings, driver, region, instanceType string) (cloud.Offering, bool) {
 	var best cloud.Offering
@@ -881,7 +889,7 @@ func (b *Brain) cheapestOffering(s Settings, driver, region, instanceType string
 		if off.InstanceType != instanceType {
 			continue
 		}
-		if !found || off.PricePerHour < best.PricePerHour {
+		if !found || riskyPrice(s, off) < riskyPrice(s, best) {
 			best = off
 			found = true
 		}
@@ -983,6 +991,7 @@ func demands(s Settings) []optimizer.Demand {
 			MemoryGiBPerSlot:  w.MemoryGiBPerSlot,
 			ReservedMemoryGiB: s.Placement.ReservedMemoryGiB,
 			SLAP95:            time.Duration(w.SLAP95Ms) * time.Millisecond,
+			SpreadRegions:     w.SpreadRegions,
 		})
 	}
 	return list

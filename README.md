@@ -132,9 +132,9 @@ gleaner cert -hosts 203.0.113.10 -cert brain.crt -key brain.key
 Browsers do not trust a self-signed certificate; open the brain URL once and accept it
 before pointing the console at it.
 
-**Managed regions.** With a driver that can create networks and images (`alicloud` can),
-the brain sets a region up itself. Give the brain its public address and the gleaner
-binary it hands to new instances:
+**Regions.** With a driver that can create networks and images and look up instances
+(`alicloud` can), the brain sets every enabled region up itself. Give the brain its
+public address and the gleaner binary it hands to new instances:
 
 ```jsonc
 // brain.json
@@ -142,56 +142,48 @@ binary it hands to new instances:
 "binaries": { "linux/amd64": "/opt/gleaner/bin/gleaner" }
 ```
 
-Then enable a region with a managed gateway in the settings:
+Then enable the region in the settings:
 
 ```json
-{
-  "driver": "alicloud",
-  "region": "ap-northeast-1",
-  "enabled": true,
-  "gateway": { "mode": "managed", "instance_type": "ecs.e-c1m1.large", "public_bandwidth_mbps": 20, "period_months": 1 }
-}
+{ "driver": "alicloud", "region": "ap-northeast-1", "enabled": true, "preference_weight": 1, "max_instances": 4 }
 ```
 
 The brain then, in the background:
 
-1. creates a VPC, a vswitch in every zone and a security group, all tagged `gleaner-network`;
+1. creates a VPC, a vswitch in every zone and a security group, all tagged
+   `gleaner-network`, with the data-plane port 17620 open to the internet;
 2. builds an image on a temporary spot instance: it installs gleaner as the `gleaner-node`
    service, docker and make;
-3. buys a subscription gateway from that image, paid for `period_months` and then renewed
-   monthly. The gateway exchanges a one-time token for its own secret and starts
-   heartbeating;
-4. launches spot workers as usual.
+3. launches spot workers as usual, once the region has an online gateway.
 
-`GET /api/v1/regions` and the `region.*`, `image.*` and `gateway.*` events show progress.
-Changing the brain's binary builds new images and replaces the workers. Changing a
-workload only redeploys it in place, see [Workload](#workload). Images the brain built are
-deleted once nothing runs on them.
+`GET /api/v1/regions` and the `region.*` and `image.*` events show progress. Images the
+brain built are deleted once nothing runs on them.
 
-The gateway is a subscription instance so it is never reclaimed and keeps its public IP.
-The brain never deletes it and never buys a second one for a region on its own:
+**Gateways are yours.** The brain never buys a gateway. Launch the machine yourself, with
+whatever size, billing and bandwidth plan you want, in one of the region's vswitches and
+its security group (`RegionStatus.network`), then import it: `POST /api/v1/gateways` (or
+the console) returns a bash script; run it once as root on the machine. The gateway
+installs as the `gleaner-gateway` service, enrolls with a one-time token and gets its own
+secret. From then on the brain reads its addresses and public bandwidth cap from the cloud
+and, when the brain is upgraded, reinstalls gleaner on it in place (traffic stops for a
+few seconds). See [docs/gateways.md](docs/gateways.md) for importing, monitoring and
+replacing a gateway that has grown too small.
 
-- When the brain's binary changes, it reinstalls gleaner on the gateway in place through
-  the cloud's remote command service. Traffic stops for a few seconds.
-- A gateway that has not enrolled 10 minutes after purchase is repaired the same way.
-- Disabling the region turns auto-renew off once the last worker is gone; the gateway is
-  released when its paid period ends. Enabling the region before that turns auto-renew
-  back on.
+How the brain picks regions and machines, and the knobs that steer it, are in
+[docs/placement.md](docs/placement.md). To get events such as an overloaded gateway in
+chat or mail, add a webhook: [docs/notifications.md](docs/notifications.md).
 
-Measured on Alibaba Cloud, enabling `ap-northeast-1` with no VPC, image or gateway there,
-brain in `ap-southeast-1`:
+Measured on Alibaba Cloud, enabling `ap-northeast-1` with no VPC or image there, brain in
+`ap-southeast-1`:
 
 | Step | Time |
 | --- | --- |
 | Network: VPC, 5 vswitches, security group | 10 s |
 | Image: builder launch, setup, snapshot | 2 min 7 s |
-| Gateway: launch to enrolled and online | 33 s |
 | First worker: launch to taking work | 21 s |
-| **Settings saved to first worker taking work** | **3 min 32 s** |
 
-Regions with `"mode": "external"` use the network in the driver config and a gateway you
-run yourself. If the driver can build images, the brain still builds and rolls their
-images the same way; otherwise you provide the image too.
+A driver without these capabilities uses the network in its driver config, a gateway you
+start from a config file (`gleaner gateway -config gateway.json`) and an image you provide.
 
 ### Design rules
 

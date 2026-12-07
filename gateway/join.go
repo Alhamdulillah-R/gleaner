@@ -20,35 +20,18 @@ import (
 )
 
 /**
- * RunManaged 跑 brain 开出来的 gateway: 第一次启动向 brain 报到换身份, 之后用存在 stateDir 的身份。
+ * RunJoined 跑导入的 gateway: 第一次启动拿安装脚本写下的 join.json 向 brain 报到换身份,
+ * 之后用存在 stateDir 的身份。
  */
-func RunManaged(ctx context.Context, driver, stateDir string) error {
-	md, err := cloud.OpenMetadata(driver)
+func RunJoined(ctx context.Context, stateDir string) error {
+	join, err := loadJoin(filepath.Join(stateDir, "join.json"))
 	if err != nil {
 		return err
-	}
-
-	instanceID, err := md.InstanceID(ctx)
-	if err != nil {
-		return err
-	}
-	raw, err := md.UserData(ctx)
-	if err != nil {
-		return err
-	}
-
-	var ud wire.GatewayUserData
-	err = json.Unmarshal([]byte(raw), &ud)
-	if err != nil {
-		return fmt.Errorf("gateway: decode user data: %w", err)
-	}
-	if ud.Role != wire.RoleGateway || ud.Brain == "" || ud.EnrollToken == "" {
-		return errors.New("gateway: user data is not a gateway enrollment")
 	}
 
 	brainClient := &http.Client{Timeout: 10 * time.Second}
-	if ud.BrainCertSHA256 != "" {
-		brainClient = certs.PinnedClient(ud.BrainCertSHA256, 10*time.Second)
+	if join.BrainCertSHA256 != "" {
+		brainClient = certs.PinnedClient(join.BrainCertSHA256, 10*time.Second)
 	}
 
 	statePath := filepath.Join(stateDir, "gateway.json")
@@ -57,7 +40,27 @@ func RunManaged(ctx context.Context, driver, stateDir string) error {
 		return err
 	}
 	if !found {
-		identity, err = enroll(ctx, brainClient, ud, instanceID)
+		if join.EnrollToken == "" {
+			return fmt.Errorf("gateway: no identity in %s and no enroll_token in join.json, import the gateway again from the console", stateDir)
+		}
+		md, err := cloud.OpenMetadata(join.Driver)
+		if err != nil {
+			return err
+		}
+		instanceID, err := md.InstanceID(ctx)
+		if err != nil {
+			return err
+		}
+		privateIP, err := md.PrivateIP(ctx)
+		if err != nil {
+			return err
+		}
+
+		identity, err = enroll(ctx, brainClient, join, wire.EnrollRequest{
+			InstanceID:  instanceID,
+			EnrollToken: join.EnrollToken,
+			PrivateIP:   privateIP,
+		})
 		if err != nil {
 			return err
 		}
@@ -73,9 +76,9 @@ func RunManaged(ctx context.Context, driver, stateDir string) error {
 		ID:              identity.ID,
 		Driver:          identity.Driver,
 		Region:          identity.Region,
-		Brain:           ud.Brain,
+		Brain:           join.Brain,
 		Secret:          identity.Secret,
-		BrainCertSHA256: ud.BrainCertSHA256,
+		BrainCertSHA256: join.BrainCertSHA256,
 		PrivateListen:   identity.PrivateAddr,
 		PrivateAddr:     identity.PrivateAddr,
 		PublicAddr:      identity.PublicAddr,
@@ -90,16 +93,36 @@ func RunManaged(ctx context.Context, driver, stateDir string) error {
 }
 
 /**
+ * loadJoin 读安装脚本写下的报到信息。
+ */
+func loadJoin(path string) (wire.GatewayJoin, error) {
+	var join wire.GatewayJoin
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return join, fmt.Errorf("gateway: read %s, run the install command from the console first: %w", path, err)
+	}
+	err = json.Unmarshal(data, &join)
+	if err != nil {
+		return join, fmt.Errorf("gateway: decode %s: %w", path, err)
+	}
+	if join.Brain == "" || join.Driver == "" {
+		return join, fmt.Errorf("gateway: %s needs brain and driver", path)
+	}
+	return join, nil
+}
+
+/**
  * enroll 拿一次性 token 向 brain 换身份, brain 暂时连不上就一直重试。
  */
-func enroll(ctx context.Context, client *http.Client, ud wire.GatewayUserData, instanceID string) (wire.EnrollResponse, error) {
-	body, err := json.Marshal(wire.EnrollRequest{InstanceID: instanceID, EnrollToken: ud.EnrollToken})
+func enroll(ctx context.Context, client *http.Client, join wire.GatewayJoin, req wire.EnrollRequest) (wire.EnrollResponse, error) {
+	body, err := json.Marshal(req)
 	if err != nil {
 		return wire.EnrollResponse{}, err
 	}
 
 	for {
-		identity, retry, err := enrollOnce(ctx, client, ud.Brain, body)
+		identity, retry, err := enrollOnce(ctx, client, join.Brain, body)
 		if err == nil {
 			return identity, nil
 		}

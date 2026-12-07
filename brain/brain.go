@@ -44,9 +44,13 @@ type Brain struct {
 	recoveries      []*pendingRecovery
 	rollout         bool
 	alerts          map[string]Alert
-	// brain 开出来的 gateway, 按 gateway ID
-	managed    map[string]*managedGateway
-	regionJobs map[string]*regionJob
+	// 从控制台导入的 gateway, 按 gateway ID
+	imported map[string]*importedGateway
+	// 正在换下来的 gateway, 导入的和配置文件起的都可以, 存在 kv 的 gateway_draining 里
+	draining map[string]bool
+	// 已经报过 gateway.drained 的
+	drainedAnnounced map[string]bool
+	regionJobs       map[string]*regionJob
 	// 做镜像时发给临时机的 gleaner, 按平台
 	binaries map[string]binaryFile
 	// 按 "地域/可用区/机型"
@@ -64,8 +68,6 @@ type Brain struct {
 	logDir string
 	// 机型目录和 spot 价, 按 driver
 	markets map[string]*market
-	// gateway 报价, 按询价参数
-	quotes map[string]cachedQuote
 }
 
 /**
@@ -90,6 +92,12 @@ type gatewayState struct {
 	Gateway
 	lastHeartbeat time.Time
 	workers       map[string]wire.WorkerReport
+	// 连续超过告警线和连续回落的心跳次数, 按 cpu / memory / bandwidth
+	hot  map[string]int
+	cool map[string]int
+	// 上次采样以来每次心跳的负载加起来, 采样时取平均
+	loadSum   wire.MachineLoad
+	loadCount int
 }
 
 type trafficKey struct {
@@ -122,23 +130,24 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 	}
 
 	b := &Brain{
-		cfg:             cfg,
-		store:           st,
-		providers:       map[string]cloud.Provider{},
-		subs:            map[chan Event]struct{}{},
-		instances:       map[string]*tracked{},
-		gateways:        map[string]*gatewayState{},
-		traffic:         map[trafficKey]*trafficWindow{},
-		instanceTraffic: map[string]*wire.Traffic{},
-		lastSampleAt:    time.Now(),
-		alerts:          map[string]Alert{},
-		managed:         map[string]*managedGateway{},
-		regionJobs:      map[string]*regionJob{},
+		cfg:              cfg,
+		store:            st,
+		providers:        map[string]cloud.Provider{},
+		subs:             map[chan Event]struct{}{},
+		instances:        map[string]*tracked{},
+		gateways:         map[string]*gatewayState{},
+		traffic:          map[trafficKey]*trafficWindow{},
+		instanceTraffic:  map[string]*wire.Traffic{},
+		lastSampleAt:     time.Now(),
+		alerts:           map[string]Alert{},
+		imported:         map[string]*importedGateway{},
+		draining:         map[string]bool{},
+		drainedAnnounced: map[string]bool{},
+		regionJobs:       map[string]*regionJob{},
 
 		launchBackoff:  map[string]*launchBackoff{},
 		deployFailures: map[string]*DeployFailure{},
 		markets:        map[string]*market{},
-		quotes:         map[string]cachedQuote{},
 	}
 
 	b.binaries, err = loadBinaries(cfg.Binaries)
@@ -157,12 +166,26 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		return nil, errors.Join(err, st.close())
 	}
 
-	gws, err := st.managedGateways(ctx)
+	gws, err := st.gatewayRecords(ctx)
 	if err != nil {
 		return nil, errors.Join(err, st.close())
 	}
 	for _, g := range gws {
-		b.managed[g.ID] = &g
+		b.imported[g.ID] = &g
+	}
+	raw, found, err := st.getKV(ctx, "gateway_draining")
+	if err != nil {
+		return nil, errors.Join(err, st.close())
+	}
+	if found {
+		var ids []string
+		err = json.Unmarshal([]byte(raw), &ids)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("brain: decode gateway_draining: %w", err), st.close())
+		}
+		for _, id := range ids {
+			b.draining[id] = true
+		}
 	}
 
 	for name, raw := range cfg.Drivers {
@@ -179,7 +202,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		return nil, errors.Join(err, b.closeProviders(), st.close())
 	}
 	if !found {
-		err = validateSettings(cfg.Settings, b.driverNames(), b.managedDrivers())
+		err = validateSettings(cfg.Settings, b.driverNames())
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("brain: settings in config: %w", err), b.closeProviders(), st.close())
 		}
@@ -193,7 +216,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 	fillEmpty(&settings.SettingsBody)
 	b.settings = settings
 
-	raw, found, err := st.getKV(ctx, "control")
+	raw, found, err = st.getKV(ctx, "control")
 	if err != nil {
 		return nil, errors.Join(err, b.closeProviders(), st.close())
 	}
@@ -226,7 +249,7 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		return nil, errors.Join(err, b.closeProviders(), st.close())
 	}
 
-	log.Printf("[Info] brain: settings v%d, %d live instances, %d managed gateways, drivers %v (managed regions: %v)", settings.Version, len(alive), len(b.managed), b.driverNames(), b.managedDrivers())
+	log.Printf("[Info] brain: settings v%d, %d live instances, %d imported gateways, drivers %v (building networks and images: %v)", settings.Version, len(alive), len(b.imported), b.driverNames(), b.managedDrivers())
 	return b, nil
 }
 
@@ -258,6 +281,7 @@ func (b *Brain) Run(ctx context.Context) error {
 		}()
 	}
 
+	go b.notify(ctx)
 	b.reconcile(ctx)
 
 	reconcileTicker := time.NewTicker(10 * time.Second)
@@ -312,7 +336,7 @@ func (b *Brain) driverNames() []string {
 }
 
 /**
- * managedDrivers 是能自己建网络、做镜像的 driver, 只有它们的地域能用 managed gateway。
+ * managedDrivers 是能自己建网络、做镜像、查实例的 driver, brain 给它们的地域准备网络和 worker 镜像, 也只有它们能导入 gateway。
  */
 func (b *Brain) managedDrivers() []string {
 	var names []string

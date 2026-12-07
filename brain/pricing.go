@@ -7,7 +7,6 @@ import (
 	"log"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
@@ -42,12 +41,6 @@ type typePrices struct {
 	at     time.Time
 	prices []cloud.SpotPrice
 	err    string
-}
-
-type cachedQuote struct {
-	at    time.Time
-	quote cloud.SubscriptionQuote
-	err   string
 }
 
 /**
@@ -232,38 +225,6 @@ func (b *Brain) fetchPrices(driver string, m *market, key string) {
 	delete(m.queued, key)
 }
 
-/**
- * gatewayQuote 给包年包月 gateway 询价, 同样的参数一小时内走缓存。
- */
-func (b *Brain) gatewayQuote(ctx context.Context, driver, region, instanceType string, months, bandwidth int) (cloud.SubscriptionQuote, time.Time, error) {
-	pricer, ok := b.providers[driver].(cloud.SubscriptionPricer)
-	if !ok {
-		return cloud.SubscriptionQuote{}, time.Time{}, fmt.Errorf("driver %s cannot quote subscription prices", driver)
-	}
-
-	key := fmt.Sprintf("%s/%s/%s/%d/%d", driver, region, instanceType, months, bandwidth)
-	b.mu.Lock()
-	cached, ok := b.quotes[key]
-	b.mu.Unlock()
-	if ok && time.Since(cached.at) < priceTTL {
-		if cached.err != "" {
-			return cloud.SubscriptionQuote{}, cached.at, fmt.Errorf("%s", cached.err)
-		}
-		return cached.quote, cached.at, nil
-	}
-
-	quote, err := pricer.SubscriptionPrice(ctx, region, instanceType, months, bandwidth)
-	entry := cachedQuote{at: time.Now().UTC(), quote: quote}
-	if err != nil {
-		entry.err = err.Error()
-	}
-
-	b.mu.Lock()
-	b.quotes[key] = entry
-	b.mu.Unlock()
-	return quote, entry.at, err
-}
-
 func machineClass(off cloud.Offering) MachineClass {
 	mc := MachineClass{Family: off.Family, BaselineCPUPercent: off.BaselineCPUPercent}
 	if off.FamilyLevel != "" {
@@ -331,6 +292,7 @@ func offeringPrice(policy MachinePolicy, off cloud.Offering) OfferingPrice {
 		PricePerGiBHour:        off.PricePerHour / off.MemoryGiB,
 		Currency:               off.Currency,
 		InterruptionRate:       off.InterruptionRate,
+		Stock:                  stockOf(off),
 		Launchable:             reason == "",
 		NotLaunchableReason:    reason,
 		MachineClass:           machineClass(off),
@@ -418,30 +380,11 @@ func sortRegionPrices(list []RegionPrice) {
 }
 
 /**
- * attachGatewayPrices 给每个有报价的地域查 gateway 月费, 一次并发查 8 个。
+ * stockOf 是报价的库存状态, driver 不报时当有货。
  */
-func (b *Brain) attachGatewayPrices(ctx context.Context, driver string, list []RegionPrice, instanceType string, months, bandwidth int) {
-	sem := make(chan struct{}, 8)
-	wg := sync.WaitGroup{}
-	for i := range list {
-		if list[i].Cheapest == nil {
-			continue
-		}
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			quote, _, err := b.gatewayQuote(ctx, driver, list[i].Region, instanceType, months, bandwidth)
-			if err != nil {
-				list[i].GatewayError = err.Error()
-				return
-			}
-			list[i].Gateway = &GatewayQuote{
-				FirstPayment:   quote.FirstPayment,
-				MonthlyRenewal: quote.MonthlyRenewal,
-				Currency:       quote.Currency,
-			}
-		})
+func stockOf(off cloud.Offering) string {
+	if off.Stock == "" {
+		return cloud.StockWithStock
 	}
-	wg.Wait()
+	return off.Stock
 }

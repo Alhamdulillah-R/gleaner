@@ -21,6 +21,7 @@ import (
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/Alhamdulillah-R/gleaner/gen/gleanerv1"
 	"github.com/Alhamdulillah-R/gleaner/wire"
@@ -121,7 +122,10 @@ func (d *dataPlane) Call(ctx context.Context, req *gleanerv1.CallRequest) (*glea
 	}
 	g := d.g
 
-	wk, done, err := g.acquire(ctx, req.Workload, req.Affinity)
+	wk, done, err := g.acquire(ctx, req.Workload, req.Affinity, !relayed(ctx))
+	if errors.Is(err, errRelay) {
+		return g.relayCall(ctx, req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +134,11 @@ func (d *dataPlane) Call(ctx context.Context, req *gleanerv1.CallRequest) (*glea
 	resp, err := g.forward(ctx, wk.addr, req)
 	ms := float64(time.Since(start).Microseconds()) / 1000
 	failed := err != nil || resp.Status >= 500
-	done(ms, failed)
+	out := 0
+	if err == nil {
+		out = proto.Size(resp)
+	}
+	done(ms, failed, int64(proto.Size(req)), int64(out))
 
 	if err != nil {
 		if ctx.Err() != nil {
@@ -142,11 +150,9 @@ func (d *dataPlane) Call(ctx context.Context, req *gleanerv1.CallRequest) (*glea
 	return resp, nil
 }
 
-func (d *dataPlane) Release(_ context.Context, req *gleanerv1.ReleaseRequest) (*gleanerv1.ReleaseResponse, error) {
+func (d *dataPlane) Release(ctx context.Context, req *gleanerv1.ReleaseRequest) (*gleanerv1.ReleaseResponse, error) {
 	g := d.g
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	k := sessionKey{req.Workload, req.Affinity}
 	s, ok := g.sessions[k]
 	if ok {
@@ -154,6 +160,12 @@ func (d *dataPlane) Release(_ context.Context, req *gleanerv1.ReleaseRequest) (*
 		if s.active == 0 {
 			g.dropSession(k, s)
 		}
+	}
+	g.mu.Unlock()
+
+	// 这台没有这个 affinity, 它多半是转给别的 gateway 时建的
+	if !ok && !relayed(ctx) {
+		return g.relayRelease(ctx, req)
 	}
 	return &gleanerv1.ReleaseResponse{}, nil
 }
@@ -168,9 +180,10 @@ type picked struct {
 
 /**
  * acquire 给请求挑 worker: 有 affinity 的回到原来那台, 新的挑负载最低的空 slot, 都满时等到 ctx 结束。
+ * 这台一台 ready 的 worker 都没有、canRelay 且同地域有别的 gateway 时返回 errRelay。
  * 返回的 done 必须调用, 记下这次请求并放掉占用。
  */
-func (g *Gateway) acquire(ctx context.Context, workload, affinity string) (picked, func(ms float64, failed bool), error) {
+func (g *Gateway) acquire(ctx context.Context, workload, affinity string, canRelay bool) (picked, func(ms float64, failed bool, in, out int64), error) {
 	k := sessionKey{workload, affinity}
 
 	// 比客户端的 deadline 早一点放弃等 slot, 客户端才收得到 Busy, 知道请求没发出去
@@ -203,6 +216,11 @@ func (g *Gateway) acquire(ctx context.Context, workload, affinity string) (picke
 		}
 
 		wk, total := g.freeWorker(workload)
+		// 换 gateway 时旧的这台 worker 走光了, 客户端还连着它, 请求经内网转给新的
+		if wk == nil && total == 0 && canRelay && len(g.peers) > 0 {
+			g.mu.Unlock()
+			return picked{}, nil, errRelay
+		}
 		if wk != nil {
 			var s *session
 			if affinity != "" {
@@ -261,18 +279,18 @@ func (g *Gateway) freeWorker(workload string) (*worker, int) {
 /**
  * finish 返回请求结束时的收尾: 记统计, 放掉没有 affinity 的 slot。
  */
-func (g *Gateway) finish(workload, instanceID string, k sessionKey, s *session) func(ms float64, failed bool) {
-	return func(ms float64, failed bool) {
+func (g *Gateway) finish(workload, instanceID string, k sessionKey, s *session) func(ms float64, failed bool, in, out int64) {
+	return func(ms float64, failed bool, in, out int64) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 
 		t := g.traffic[workload]
-		t.Observe(ms, failed)
+		t.Observe(ms, failed, in, out)
 		g.traffic[workload] = t
 
 		wk := g.workers[instanceID]
 		if wk != nil {
-			wk.traffic.Observe(ms, failed)
+			wk.traffic.Observe(ms, failed, in, out)
 		}
 
 		if s != nil {

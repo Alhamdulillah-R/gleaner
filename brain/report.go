@@ -23,6 +23,9 @@ type regionCandidate struct {
 	excluded string
 	// 观测到的实例天数不够时为 false
 	reclaimsKnown bool
+	// 挑中的可用区的库存状态和中断率
+	stock        string
+	interruption *float64
 }
 
 /**
@@ -40,7 +43,7 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 		best := map[string]cloud.Offering{}
 		for _, off := range b.launchOfferings(s, r.Driver, r.Region) {
 			prev, ok := best[off.InstanceType]
-			if !ok || off.PricePerHour < prev.PricePerHour {
+			if !ok || riskyPrice(s, off) < riskyPrice(s, prev) {
 				best[off.InstanceType] = off
 			}
 		}
@@ -56,7 +59,10 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 					Arch:         off.Arch,
 					SpotPrice:    off.PricePerHour,
 					RegionWeight: r.PreferenceWeight,
+					RiskFactor:   riskFactor(s, off),
 				},
+				stock:        stockOf(off),
+				interruption: off.InterruptionRate,
 			}
 
 			rate, known := rates[c.Key()]
@@ -77,7 +83,7 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 }
 
 /**
- * sizingState 把一个地域的报价转成 optimizer 的输入, 每个机型取最便宜的可用区; 调用方要持有 mu。
+ * sizingState 把一个地域的报价转成 optimizer 的输入, 每个机型取算上风险最便宜的可用区; 调用方要持有 mu。
  */
 func (b *Brain) sizingState(s Settings, driver, region string, maxInstances int, offerings []cloud.Offering) optimizer.State {
 	rk := optimizer.RegionKey(driver, region)
@@ -96,7 +102,7 @@ func (b *Brain) sizingState(s Settings, driver, region string, maxInstances int,
 	best := map[string]cloud.Offering{}
 	for _, off := range offerings {
 		prev, ok := best[off.InstanceType]
-		if !ok || off.PricePerHour < prev.PricePerHour {
+		if !ok || riskyPrice(s, off) < riskyPrice(s, prev) {
 			best[off.InstanceType] = off
 		}
 	}
@@ -110,6 +116,7 @@ func (b *Brain) sizingState(s Settings, driver, region string, maxInstances int,
 			Arch:         off.Arch,
 			SpotPrice:    off.PricePerHour,
 			RegionWeight: weight,
+			RiskFactor:   riskFactor(s, off),
 		}
 		c.ReclaimsPerDay = rates[c.Key()]
 		state.Candidates = append(state.Candidates, c)
@@ -118,16 +125,37 @@ func (b *Brain) sizingState(s Settings, driver, region string, maxInstances int,
 }
 
 /**
- * cheapestIn 找某个机型最便宜的可用区报价。
+ * cheapestIn 找某个机型算上风险最便宜的可用区报价, 和调度挑的是同一个。
  */
-func cheapestIn(offerings []cloud.Offering, instanceType string) cloud.Offering {
+func cheapestIn(s Settings, offerings []cloud.Offering, instanceType string) cloud.Offering {
 	var best cloud.Offering
 	for _, off := range offerings {
-		if off.InstanceType == instanceType && (best.InstanceType == "" || off.PricePerHour < best.PricePerHour) {
+		if off.InstanceType == instanceType && (best.InstanceType == "" || riskyPrice(s, off) < riskyPrice(s, best)) {
 			best = off
 		}
 	}
 	return best
+}
+
+/**
+ * riskFactor 把云厂商给的回收风险折成成本系数: (1 + placement.interruption_weight × 中断率), 不再补货的再除以 machines.closed_stock_weight。
+ */
+func riskFactor(s Settings, off cloud.Offering) float64 {
+	f := 1.0
+	if off.InterruptionRate != nil {
+		f *= 1 + s.Placement.InterruptionWeight*(*off.InterruptionRate)
+	}
+	if off.Stock == cloud.StockNoRestock && s.Machines.ClosedStockWeight > 0 {
+		f /= s.Machines.ClosedStockWeight
+	}
+	return f
+}
+
+/**
+ * riskyPrice 是算上风险系数的时价, 用来在可用区之间挑。
+ */
+func riskyPrice(s Settings, off cloud.Offering) float64 {
+	return off.PricePerHour * riskFactor(s, off)
 }
 
 /**
@@ -200,6 +228,10 @@ func (b *Brain) candidateViews(s Settings) []Candidate {
 			SpotPrice:    c.SpotPrice,
 			RegionWeight: c.RegionWeight,
 			Status:       "unmeasured",
+
+			Stock:            &c.stock,
+			InterruptionRate: c.interruption,
+			RiskFactor:       c.RiskFactor,
 		}
 		if c.reclaimsKnown {
 			rate := c.ReclaimsPerDay
@@ -451,30 +483,68 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 	return views
 }
 
+/**
+ * describeImported 给导入的 gateway 的视图补上实例、版本和带宽, 调用方要持有 mu。
+ */
+func (b *Brain) describeImported(v *Gateway, g *importedGateway, current string) {
+	v.Source = "imported"
+	v.InstanceID = g.InstanceID
+	created := g.CreatedAt
+	v.CreatedAt = &created
+	v.EnrolledAt = g.EnrolledAt
+	if g.EnrolledAt != nil {
+		upToDate := g.BinarySHA256 == current
+		v.UpToDate = &upToDate
+	}
+	if g.PublicBandwidthMbps > 0 {
+		capMbps := g.PublicBandwidthMbps
+		v.PublicBandwidthMbps = &capMbps
+	}
+	u, ok := bandwidthUsage(v.Load, g.PublicBandwidthMbps)
+	if ok {
+		v.BandwidthUsage = &u
+	}
+}
+
 func (b *Brain) gatewayViews(region string) []Gateway {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	current := b.binaries[builderPlatform].sha256
 	views := []Gateway{}
 	for _, gw := range b.gateways {
-		if region == "" || gw.Region == region {
-			views = append(views, gw.Gateway)
+		if region != "" && gw.Region != region {
+			continue
 		}
+		v := gw.Gateway
+		v.Source = "config"
+		v.Draining = b.draining[gw.ID]
+		g, ok := b.imported[gw.ID]
+		if ok {
+			b.describeImported(&v, g, current)
+		}
+		views = append(views, v)
 	}
 
-	// brain 开了但还没发过心跳的 gateway
-	for _, g := range b.managed {
+	// 导入命令还没在机器上跑, 或者报到了还没发过心跳
+	for _, g := range b.imported {
 		_, reporting := b.gateways[g.ID]
 		if reporting || (region != "" && g.Region != region) {
 			continue
 		}
-		views = append(views, Gateway{
-			ID:      g.ID,
-			Driver:  g.Driver,
-			Region:  g.Region,
-			Status:  "provisioning",
-			Workers: GatewayWorkers{},
-		})
+		v := Gateway{
+			ID:       g.ID,
+			Driver:   g.Driver,
+			Region:   g.Region,
+			Status:   "pending",
+			Workers:  GatewayWorkers{},
+			Draining: b.draining[g.ID],
+		}
+		if g.EnrolledAt != nil {
+			v.Status = "lost"
+		}
+		b.describeImported(&v, g, current)
+		views = append(views, v)
 	}
 	slices.SortFunc(views, func(x, y Gateway) int {
 		return cmp.Compare(x.ID, y.ID)
@@ -628,7 +698,7 @@ func minTime(a, b time.Time) time.Time {
 /**
  * metric 取一条时间序列, 数据面指标在数据面接上前返回空序列。
  */
-func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, step int, groupBy, region, workloadName string) (MetricSeries, error) {
+func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, step int, groupBy, region, workloadName, gatewayID string) (MetricSeries, error) {
 	b.mu.Lock()
 	currency := b.settings.Budget.Currency
 	b.mu.Unlock()
@@ -646,6 +716,14 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 		"spend_per_hour":   currency + "/h",
 		"reclaims":         "count",
 		"recovery_seconds": "s",
+
+		"traffic_in_mbps":         "Mbit/s",
+		"traffic_out_mbps":        "Mbit/s",
+		"gateway_cpu_percent":     "%",
+		"gateway_memory_used_gib": "GiB",
+		"gateway_net_rx_mbps":     "Mbit/s",
+		"gateway_net_tx_mbps":     "Mbit/s",
+		"gateway_bandwidth_usage": "ratio",
 	}
 	unit, ok := units[name]
 	if !ok {
@@ -662,7 +740,8 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 	var groups map[string][][2]any
 	var err error
 	switch name {
-	case "capacity", "in_flight", "instances", "spend_per_hour", "throughput", "rejected", "p95_ms", "error_rate", "cpu_percent", "memory_used_gib":
+	case "capacity", "in_flight", "instances", "spend_per_hour", "throughput", "rejected", "p95_ms", "error_rate", "cpu_percent", "memory_used_gib",
+		"traffic_in_mbps", "traffic_out_mbps", "gateway_cpu_percent", "gateway_memory_used_gib", "gateway_net_rx_mbps", "gateway_net_tx_mbps", "gateway_bandwidth_usage":
 		filter := map[string]string{}
 		if region != "" {
 			filter["region"] = region
@@ -670,8 +749,11 @@ func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, ste
 		if workloadName != "" {
 			filter["workload"] = workloadName
 		}
-		// 比例和耗时不能相加, 同一时刻的几组取平均
-		average := slices.Contains([]string{"p95_ms", "error_rate", "cpu_percent", "memory_used_gib"}, name)
+		if gatewayID != "" {
+			filter["gateway"] = gatewayID
+		}
+		// 比例和耗时不能相加, 同一时刻的几组取平均; 速率可以相加
+		average := slices.Contains([]string{"p95_ms", "error_rate", "cpu_percent", "memory_used_gib", "gateway_cpu_percent", "gateway_memory_used_gib", "gateway_bandwidth_usage"}, name)
 		groups, err = b.store.series(ctx, name, from, to, step, groupBy, filter, average)
 
 	case "reclaims", "recovery_seconds":
@@ -797,6 +879,8 @@ func (b *Brain) sample(ctx context.Context) {
 		labels := map[string]string{"region": k.region, "workload": k.workload, "gateway": k.gateway}
 		samples = append(samples, sample{Name: "throughput", Labels: labels, Value: float64(win.traffic.Requests) / seconds})
 		samples = append(samples, sample{Name: "rejected", Labels: labels, Value: float64(win.rejected)})
+		samples = append(samples, sample{Name: "traffic_in_mbps", Labels: labels, Value: float64(win.traffic.BytesIn) * 8 / seconds / 1e6})
+		samples = append(samples, sample{Name: "traffic_out_mbps", Labels: labels, Value: float64(win.traffic.BytesOut) * 8 / seconds / 1e6})
 		if win.traffic.Requests > 0 {
 			p95, _ := win.traffic.Quantile(0.95)
 			samples = append(samples, sample{Name: "p95_ms", Labels: labels, Value: p95})
@@ -850,6 +934,36 @@ func (b *Brain) sample(ctx context.Context) {
 	}
 	for k, v := range inFlight {
 		samples = append(samples, sample{Name: "in_flight", Labels: map[string]string{"region": k.region, "workload": k.workload, "gateway": k.gateway}, Value: v})
+	}
+
+	// gateway 整机负载取这一分钟每次心跳的平均
+	for _, gw := range b.gateways {
+		if gw.loadCount == 0 {
+			continue
+		}
+		n := float64(gw.loadCount)
+		avg := wire.MachineLoad{
+			CPUPercent:     gw.loadSum.CPUPercent / n,
+			MemoryUsedGiB:  gw.loadSum.MemoryUsedGiB / n,
+			MemoryTotalGiB: gw.loadSum.MemoryTotalGiB,
+			NetRxMbps:      gw.loadSum.NetRxMbps / n,
+			NetTxMbps:      gw.loadSum.NetTxMbps / n,
+		}
+		gw.loadSum = wire.MachineLoad{}
+		gw.loadCount = 0
+
+		labels := map[string]string{"region": gw.Region, "gateway": gw.ID}
+		samples = append(samples, sample{Name: "gateway_cpu_percent", Labels: labels, Value: avg.CPUPercent})
+		samples = append(samples, sample{Name: "gateway_memory_used_gib", Labels: labels, Value: avg.MemoryUsedGiB})
+		samples = append(samples, sample{Name: "gateway_net_rx_mbps", Labels: labels, Value: avg.NetRxMbps})
+		samples = append(samples, sample{Name: "gateway_net_tx_mbps", Labels: labels, Value: avg.NetTxMbps})
+		g, ok := b.imported[gw.ID]
+		if ok {
+			u, known := bandwidthUsage(&avg, g.PublicBandwidthMbps)
+			if known {
+				samples = append(samples, sample{Name: "gateway_bandwidth_usage", Labels: labels, Value: u})
+			}
+		}
 	}
 
 	type instKey struct{ region, instanceType, workload string }
