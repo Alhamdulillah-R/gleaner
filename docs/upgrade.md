@@ -56,6 +56,11 @@ systemctl restart gleaner-gateway
 Its workers re-register within 15 seconds. Do this right after the brain, before the
 workers are replaced.
 
+Check `journalctl -u gleaner-gateway` right after the restart: a newer version may need
+new config keys and exits until they are set. For example, a gateway older than the
+client TLS endpoint needs `cert_file` and `key_file` in `/etc/gleaner/gateway.json`.
+The files do not have to exist; the gateway generates the certificate on first start.
+
 ## Rolling back
 
 Same steps with the previous binary.
