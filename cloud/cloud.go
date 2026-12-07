@@ -23,6 +23,8 @@ type Offering struct {
 	// 每小时 spot 价, 币种见 Currency
 	PricePerHour float64
 	Currency     string
+	// 云厂商给的近期 spot 中断率 (0~1), 不提供时为 nil
+	InterruptionRate *float64
 }
 
 /**
@@ -127,6 +129,24 @@ type ImageBuilder interface {
 	// progress 收到每个阶段的说明, 失败时 error 里带上脚本输出
 	BuildImage(ctx context.Context, spec ImageBuildSpec, progress func(stage string)) (string, error)
 	DeleteImage(ctx context.Context, region, imageID string) error
+}
+
+/**
+ * SubscriptionQuote 是一台包年包月实例的报价, 不含按流量计费的公网流量。
+ */
+type SubscriptionQuote struct {
+	// 首次购买 months 个月要付的钱
+	FirstPayment float64
+	// 之后每月续费的钱
+	MonthlyRenewal float64
+	Currency       string
+}
+
+/**
+ * SubscriptionPricer 是可选能力: 给包年包月实例询价, 控制台在买 gateway 前展示费用。
+ */
+type SubscriptionPricer interface {
+	SubscriptionPrice(ctx context.Context, region, instanceType string, months, publicBandwidthMbps int) (SubscriptionQuote, error)
 }
 
 /**

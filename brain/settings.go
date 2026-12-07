@@ -14,6 +14,9 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/workload"
 )
 
+// managed gateway 可选的购买月数
+var periodMonthValues = []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36}
+
 /**
  * validateSettings 检查一份设置, 返回所有问题而不是第一个。
  */
@@ -59,7 +62,7 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 			if r.Gateway.PublicBandwidthMbps < 1 {
 				bad("%s.gateway.public_bandwidth_mbps must be at least 1 for a managed gateway", p)
 			}
-			if !slices.Contains([]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36}, r.Gateway.PeriodMonths) {
+			if !slices.Contains(periodMonthValues, r.Gateway.PeriodMonths) {
 				bad("%s.gateway.period_months must be 1-9, 12, 24 or 36 for a managed gateway", p)
 			}
 		default:

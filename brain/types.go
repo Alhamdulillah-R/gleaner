@@ -378,4 +378,65 @@ type Offering struct {
 	Arch         string  `json:"arch"`
 	PricePerHour float64 `json:"price_per_hour"`
 	Currency     string  `json:"currency"`
+	// 近期 spot 中断率 0~1, 云厂商不提供时为 null
+	InterruptionRate *float64 `json:"interruption_rate"`
+}
+
+/**
+ * GatewayQuote 是包年包月 gateway 的报价, 公网流量另按流量计费。
+ */
+type GatewayQuote struct {
+	FirstPayment   float64 `json:"first_payment"`
+	MonthlyRenewal float64 `json:"monthly_renewal"`
+	Currency       string  `json:"currency"`
+}
+
+type GatewayPrice struct {
+	Driver              string `json:"driver"`
+	Region              string `json:"region"`
+	InstanceType        string `json:"instance_type"`
+	PeriodMonths        int    `json:"period_months"`
+	PublicBandwidthMbps int    `json:"public_bandwidth_mbps"`
+	GatewayQuote
+	AsOf time.Time `json:"as_of"`
+}
+
+/**
+ * OfferingPrice 是一个地域里某个机型最便宜的可用区报价。
+ */
+type OfferingPrice struct {
+	InstanceType     string   `json:"instance_type"`
+	Zone             string   `json:"zone"`
+	CPU              int      `json:"cpu"`
+	MemoryGiB        float64  `json:"memory_gib"`
+	Arch             string   `json:"arch"`
+	PricePerHour     float64  `json:"price_per_hour"`
+	PricePerVCPUHour float64  `json:"price_per_vcpu_hour"`
+	PricePerGiBHour  float64  `json:"price_per_gib_hour"`
+	Currency         string   `json:"currency"`
+	InterruptionRate *float64 `json:"interruption_rate"`
+}
+
+/**
+ * RegionPrice 是比价页上的一个地域。
+ */
+type RegionPrice struct {
+	Region string `json:"region"`
+	// 已经在设置里启用
+	Enabled bool `json:"enabled"`
+	// 每 vCPU 小时最便宜的那条
+	Cheapest  *OfferingPrice  `json:"cheapest"`
+	Offerings []OfferingPrice `json:"offerings"`
+	// 查这个地域的报价失败时的原因
+	Error        string        `json:"error"`
+	Gateway      *GatewayQuote `json:"gateway"`
+	GatewayError string        `json:"gateway_error"`
+}
+
+type PriceComparison struct {
+	Driver string `json:"driver"`
+	// 报价数据的时间, 还没查过时为 null
+	AsOf       *time.Time    `json:"as_of"`
+	Refreshing bool          `json:"refreshing"`
+	Regions    []RegionPrice `json:"regions"`
 }

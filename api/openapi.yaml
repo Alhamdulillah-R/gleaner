@@ -638,6 +638,69 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /drivers/{driver}/regions/{region}/gateway-price:
+    get:
+      tags: [drivers]
+      summary: Price of a managed gateway before buying it
+      description: Asks the cloud what the subscription gateway would cost. Works for regions that are not enabled yet. Quotes are cached for an hour.
+      operationId: getGatewayPrice
+      parameters:
+        - { name: driver, in: path, required: true, schema: { type: string } }
+        - { name: region, in: path, required: true, schema: { type: string } }
+        - { name: instance_type, in: query, required: true, schema: { type: string } }
+        - name: period_months
+          in: query
+          required: true
+          schema: { type: integer, enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36] }
+        - { name: public_bandwidth_mbps, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GatewayPrice" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /drivers/{driver}/price-comparison:
+    get:
+      tags: [drivers]
+      summary: Spot prices of every region of a driver, cheapest first
+      description: |
+        Covers every region the account can use, enabled or not, and the instance types in
+        the driver config. Spot prices are read in the background and kept for an hour: the
+        first call returns no regions and `refreshing: true`; poll until `refreshing` is
+        false. Gateway prices are added when `gateway_instance_type` is given.
+      operationId: comparePrices
+      parameters:
+        - { name: driver, in: path, required: true, schema: { type: string } }
+        - name: instance_types
+          in: query
+          description: Comma-separated instance types to keep.
+          schema: { type: string }
+        - { name: min_cpu, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: arch, in: query, schema: { type: string, enum: [amd64, arm64] } }
+        - name: gateway_instance_type
+          in: query
+          description: Quote a managed gateway of this type in every region that has prices.
+          schema: { type: string }
+        - name: gateway_period_months
+          in: query
+          description: Required with `gateway_instance_type`.
+          schema: { type: integer, enum: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 24, 36] }
+        - name: gateway_bandwidth_mbps
+          in: query
+          description: Required with `gateway_instance_type`.
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PriceComparison" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
   /regions:
     get:
       tags: [drivers]
@@ -1403,7 +1466,7 @@ components:
 
     Offering:
       type: object
-      required: [region, zone, instance_type, cpu, memory_gib, arch, price_per_hour, currency]
+      required: [region, zone, instance_type, cpu, memory_gib, arch, price_per_hour, currency, interruption_rate]
       properties:
         region: { type: string }
         zone: { type: string }
@@ -1411,5 +1474,104 @@ components:
         cpu: { type: integer }
         memory_gib: { type: number }
         arch: { type: string, enum: [amd64, arm64] }
-        price_per_hour: { type: number }
+        price_per_hour:
+          type: number
+          description: Spot price per instance-hour.
         currency: { type: string }
+        interruption_rate:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: Recent spot interruption rate reported by the cloud, 0.03 meaning 3%. Null when the cloud gives none for this zone and type.
+
+    GatewayQuote:
+      type: object
+      description: Price of a subscription gateway. Public traffic is billed separately by volume and is not included.
+      required: [first_payment, monthly_renewal, currency]
+      properties:
+        first_payment:
+          type: number
+          description: Charged when the gateway is bought, for `period_months`.
+        monthly_renewal:
+          type: number
+          description: Charged every month after the first period.
+        currency: { type: string }
+
+    GatewayPrice:
+      allOf:
+        - $ref: "#/components/schemas/GatewayQuote"
+        - type: object
+          required: [driver, region, instance_type, period_months, public_bandwidth_mbps, as_of]
+          properties:
+            driver: { type: string }
+            region: { type: string }
+            instance_type: { type: string }
+            period_months: { type: integer }
+            public_bandwidth_mbps: { type: integer }
+            as_of:
+              type: string
+              format: date-time
+              description: When the cloud was asked; quotes are cached for an hour.
+
+    OfferingPrice:
+      type: object
+      description: The cheapest zone of one instance type in a region.
+      required: [instance_type, zone, cpu, memory_gib, arch, price_per_hour, price_per_vcpu_hour, price_per_gib_hour, currency, interruption_rate]
+      properties:
+        instance_type: { type: string }
+        zone: { type: string }
+        cpu: { type: integer }
+        memory_gib: { type: number }
+        arch: { type: string, enum: [amd64, arm64] }
+        price_per_hour: { type: number }
+        price_per_vcpu_hour: { type: number }
+        price_per_gib_hour: { type: number }
+        currency: { type: string }
+        interruption_rate:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+
+    RegionPrice:
+      type: object
+      required: [region, enabled, cheapest, offerings, error, gateway, gateway_error]
+      properties:
+        region: { type: string }
+        enabled:
+          type: boolean
+          description: The region is already enabled in the settings.
+        cheapest:
+          description: The offering with the lowest price per vCPU-hour, null when the region has none.
+          oneOf:
+            - $ref: "#/components/schemas/OfferingPrice"
+            - type: "null"
+        offerings:
+          type: array
+          description: Cheapest zone per instance type, sorted by price per vCPU-hour.
+          items: { $ref: "#/components/schemas/OfferingPrice" }
+        error:
+          type: string
+          description: Why the region's prices could not be read, empty when they could.
+        gateway:
+          description: Gateway price, only when `gateway_instance_type` was given and the quote succeeded.
+          oneOf:
+            - $ref: "#/components/schemas/GatewayQuote"
+            - type: "null"
+        gateway_error: { type: string }
+
+    PriceComparison:
+      type: object
+      required: [driver, as_of, refreshing, regions]
+      properties:
+        driver: { type: string }
+        as_of:
+          type: [string, "null"]
+          format: date-time
+          description: When the spot prices were read. Null before the first read has finished.
+        refreshing:
+          type: boolean
+          description: Prices are being read in the background; poll again in a few seconds.
+        regions:
+          type: array
+          description: Regions with prices first, cheapest per vCPU-hour first.
+          items: { $ref: "#/components/schemas/RegionPrice" }

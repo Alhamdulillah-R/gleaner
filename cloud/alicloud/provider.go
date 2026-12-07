@@ -289,6 +289,11 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 		}
 	}
 
+	rates, err := p.interruptionRates(ctx, client, region, types)
+	if err != nil {
+		return nil, err
+	}
+
 	offerings := make([]*cloud.Offering, len(pairs))
 	errs := make([]error, len(pairs))
 	sem := make(chan struct{}, 8)
@@ -329,6 +334,10 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 				Arch:         spec.arch,
 				PricePerHour: price,
 				Currency:     currency,
+			}
+			rate, ok := rates[pr.zone+"/"+pr.instanceType]
+			if ok {
+				offerings[i].InterruptionRate = &rate
 			}
 		})
 	}

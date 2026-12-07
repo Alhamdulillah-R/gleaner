@@ -55,6 +55,8 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("POST /control/terminate-all", b.handleTerminateAll)
 	api.HandleFunc("GET /drivers", b.handleListDrivers)
 	api.HandleFunc("GET /drivers/{driver}/regions/{region}/offerings", b.handleListOfferings)
+	api.HandleFunc("GET /drivers/{driver}/regions/{region}/gateway-price", b.handleGatewayPrice)
+	api.HandleFunc("GET /drivers/{driver}/price-comparison", b.handlePriceComparison)
 	api.HandleFunc("GET /regions", b.handleListRegions)
 	api.HandleFunc("POST /drivers/{driver}/regions/{region}/rebuild-image", b.handleRebuildImage)
 	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -925,17 +927,115 @@ func (b *Brain) handleListOfferings(w http.ResponseWriter, r *http.Request) {
 	items := []Offering{}
 	for _, off := range list {
 		items = append(items, Offering{
-			Region:       off.Region,
-			Zone:         off.Zone,
-			InstanceType: off.InstanceType,
-			CPU:          off.CPU,
-			MemoryGiB:    off.MemoryGiB,
-			Arch:         off.Arch,
-			PricePerHour: off.PricePerHour,
-			Currency:     off.Currency,
+			Region:           off.Region,
+			Zone:             off.Zone,
+			InstanceType:     off.InstanceType,
+			CPU:              off.CPU,
+			MemoryGiB:        off.MemoryGiB,
+			Arch:             off.Arch,
+			PricePerHour:     off.PricePerHour,
+			Currency:         off.Currency,
+			InterruptionRate: off.InterruptionRate,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (b *Brain) handleGatewayPrice(w http.ResponseWriter, r *http.Request) {
+	driver := r.PathValue("driver")
+	region := r.PathValue("region")
+	if _, ok := b.providers[driver]; !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", driver))
+		return
+	}
+
+	q := r.URL.Query()
+	instanceType := q.Get("instance_type")
+	months, err1 := strconv.Atoi(q.Get("period_months"))
+	bandwidth, err2 := strconv.Atoi(q.Get("public_bandwidth_mbps"))
+	if instanceType == "" || err1 != nil || err2 != nil || bandwidth < 1 || !slices.Contains(periodMonthValues, months) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("instance_type, public_bandwidth_mbps (at least 1) and period_months (one of %v) are required", periodMonthValues))
+		return
+	}
+
+	quote, at, err := b.gatewayQuote(r.Context(), driver, region, instanceType, months, bandwidth)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
+		return
+	}
+
+	resp := GatewayPrice{
+		Driver:              driver,
+		Region:              region,
+		InstanceType:        instanceType,
+		PeriodMonths:        months,
+		PublicBandwidthMbps: bandwidth,
+		GatewayQuote: GatewayQuote{
+			FirstPayment:   quote.FirstPayment,
+			MonthlyRenewal: quote.MonthlyRenewal,
+			Currency:       quote.Currency,
+		},
+		AsOf: at,
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
+	driver := r.PathValue("driver")
+	if _, ok := b.providers[driver]; !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", driver))
+		return
+	}
+
+	q := r.URL.Query()
+	filter := priceFilter{arch: q.Get("arch")}
+	if v := q.Get("instance_types"); v != "" {
+		filter.instanceTypes = strings.Split(v, ",")
+	}
+	if v := q.Get("min_cpu"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "min_cpu must be a non-negative integer")
+			return
+		}
+		filter.minCPU = n
+	}
+
+	gatewayType := q.Get("gateway_instance_type")
+	months, bandwidth := 1, 1
+	if gatewayType != "" {
+		var err1, err2 error
+		months, err1 = strconv.Atoi(q.Get("gateway_period_months"))
+		bandwidth, err2 = strconv.Atoi(q.Get("gateway_bandwidth_mbps"))
+		if err1 != nil || err2 != nil || bandwidth < 1 || !slices.Contains(periodMonthValues, months) {
+			writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("with gateway_instance_type, gateway_bandwidth_mbps (at least 1) and gateway_period_months (one of %v) are required", periodMonthValues))
+			return
+		}
+	}
+
+	b.mu.Lock()
+	snap := b.pricesOf(driver)
+	enabled := map[string]bool{}
+	for _, rs := range b.settings.Regions {
+		if rs.Driver == driver && rs.Enabled {
+			enabled[rs.Region] = true
+		}
+	}
+	resp := PriceComparison{
+		Driver:     driver,
+		Refreshing: snap.refreshing,
+		Regions:    b.comparePrices(snap, filter, enabled),
+	}
+	if !snap.at.IsZero() {
+		at := snap.at
+		resp.AsOf = &at
+	}
+	b.mu.Unlock()
+
+	if gatewayType != "" {
+		b.attachGatewayPrices(r.Context(), driver, resp.Regions, gatewayType, months, bandwidth)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func requireConfirm(w http.ResponseWriter, r *http.Request, action string) bool {

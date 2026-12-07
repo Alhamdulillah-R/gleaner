@@ -47,6 +47,10 @@ type Brain struct {
 	binaries map[string]binaryFile
 	// 按 "地域/机型"
 	launchBackoff map[string]*launchBackoff
+	// 比价数据, 按 driver
+	prices map[string]*priceSnapshot
+	// gateway 报价, 按询价参数
+	quotes map[string]cachedQuote
 }
 
 /**
@@ -100,6 +104,8 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		regionJobs:  map[string]*regionJob{},
 
 		launchBackoff: map[string]*launchBackoff{},
+		prices:        map[string]*priceSnapshot{},
+		quotes:        map[string]cachedQuote{},
 	}
 
 	b.binaries, err = loadBinaries(cfg.Binaries)
