@@ -220,16 +220,25 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 	s := b.settings
 	b.checkGateways(now)
 
+	// 上一轮释放失败的先重试, 暂停时也要释放
+	var retries []terminateAction
+	for _, t := range b.instances {
+		if t.terminateRetry != "" {
+			retries = append(retries, terminateAction{id: t.ID, driver: t.Driver, reason: t.terminateRetry})
+			t.terminateRetry = ""
+		}
+	}
+
 	opt, err := optimizer.Open(s.Placement.Optimizer)
 	if err != nil {
 		log.Printf("[Error] brain: %v", err)
-		return nil, nil
+		return nil, retries
 	}
 
 	plan, err := opt.Plan(context.Background(), b.optimizerState(s), demands(s))
 	if err != nil {
 		log.Printf("[Error] brain: optimizer %s: %v", s.Placement.Optimizer, err)
-		return nil, nil
+		return nil, retries
 	}
 	b.plan = plan
 	b.planAt = now
@@ -248,11 +257,11 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 	b.finishRollout()
 
 	if b.control.Paused {
-		return nil, nil
+		return nil, retries
 	}
 
 	var launches []launchAction
-	var terminates []terminateAction
+	terminates := retries
 	raised := map[string]bool{}
 
 	// 开机后迟迟没注册的直接释放
@@ -496,7 +505,7 @@ func (b *Brain) terminate(ctx context.Context, a terminateAction) {
 			InstanceID: a.id,
 		})
 		if ok {
-			t.terminating = false
+			t.terminateRetry = a.reason
 		}
 		return
 	}

@@ -51,6 +51,8 @@ type tracked struct {
 	drainReason string
 	// 已经发起释放, 等云厂商返回
 	terminating bool
+	// 上次释放失败, 下一轮按这个原因重试
+	terminateRetry string
 }
 
 type gatewayState struct {
