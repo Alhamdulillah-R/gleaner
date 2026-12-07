@@ -109,7 +109,6 @@ type trafficWindow struct {
 type pendingRecovery struct {
 	Recovery
 	workload string
-	replica  string
 	region   string
 }
 

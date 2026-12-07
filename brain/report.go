@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"time"
 
@@ -236,16 +237,15 @@ func (b *Brain) planView(s Settings, plan optimizer.Plan, at time.Time) Plan {
 		if t.State == StateDraining || t.terminating || t.drainRequested {
 			continue
 		}
-		current[groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}]++
+		current[groupKey{t.Workload, t.Driver, t.Region, t.InstanceType}]++
 	}
 
 	listed := map[groupKey]bool{}
 	for _, item := range plan.Items {
-		k := groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}
+		k := groupKey{item.Workload, item.Driver, item.Region, item.InstanceType}
 		listed[k] = true
 		view.Items = append(view.Items, PlanItem{
 			Workload:     item.Workload,
-			Replica:      item.Replica,
 			Driver:       item.Driver,
 			Region:       item.Region,
 			InstanceType: item.InstanceType,
@@ -262,7 +262,6 @@ func (b *Brain) planView(s Settings, plan optimizer.Plan, at time.Time) Plan {
 		}
 		view.Items = append(view.Items, PlanItem{
 			Workload:     k.workload,
-			Replica:      k.replica,
 			Driver:       k.driver,
 			Region:       k.region,
 			InstanceType: k.instanceType,
@@ -273,7 +272,6 @@ func (b *Brain) planView(s Settings, plan optimizer.Plan, at time.Time) Plan {
 	slices.SortFunc(view.Items, func(x, y PlanItem) int {
 		return cmp.Or(
 			cmp.Compare(x.Workload, y.Workload),
-			cmp.Compare(x.Replica, y.Replica),
 			cmp.Compare(x.Region, y.Region),
 			cmp.Compare(x.InstanceType, y.InstanceType),
 		)
@@ -367,6 +365,7 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// key 是服务名和 RegionKey
 	capacity := map[[2]string]int{}
 	for _, gw := range b.gateways {
 		if gw.Status != "online" {
@@ -374,7 +373,7 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 		}
 		for _, w := range gw.workers {
 			if w.State == "ready" {
-				capacity[[2]string{w.Workload, w.Replica}] += w.Capacity
+				capacity[[2]string{w.Workload, optimizer.RegionKey(gw.Driver, gw.Region)}] += w.Capacity
 			}
 		}
 	}
@@ -387,7 +386,7 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 			Revision:          rev,
 			TargetConcurrency: w.TargetConcurrency,
 			SLAP95Ms:          w.SLAP95Ms,
-			Replicas:          []ReplicaStatus{},
+			Regions:           []WorkloadRegion{},
 		}
 
 		failure := b.deployFailures[w.Name]
@@ -405,38 +404,46 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 			}
 		}
 
-		for _, replica := range []string{"A", "B"} {
-			rs := ReplicaStatus{
-				Replica:     replica,
-				Concurrency: capacity[[2]string{w.Name, replica}],
-			}
-			rs.Machines = []PlannedMachine{}
-			for _, item := range b.plan.Items {
-				if item.Workload == w.Name && item.Replica == replica {
-					rs.Region = item.Region
-					rs.Machines = append(rs.Machines, PlannedMachine{
-						InstanceType: item.InstanceType,
-						Count:        item.Count,
-						Slots:        item.Slots,
-					})
+		regions := map[string]*WorkloadRegion{}
+		regionOf := func(driver, region string) *WorkloadRegion {
+			rk := optimizer.RegionKey(driver, region)
+			wr, ok := regions[rk]
+			if !ok {
+				wr = &WorkloadRegion{
+					Driver:      driver,
+					Region:      region,
+					Machines:    []PlannedMachine{},
+					Concurrency: capacity[[2]string{w.Name, rk}],
 				}
+				regions[rk] = wr
 			}
-			for _, t := range b.instances {
-				if t.Workload == w.Name && t.Replica == replica && t.State != StateDraining {
-					rs.Instances++
-				}
+			return wr
+		}
+		for _, item := range b.plan.Items {
+			if item.Workload == w.Name {
+				wr := regionOf(item.Driver, item.Region)
+				wr.Machines = append(wr.Machines, PlannedMachine{
+					InstanceType: item.InstanceType,
+					Count:        item.Count,
+					Slots:        item.Slots,
+				})
 			}
-			if rs.Instances == 0 && rs.Region == "" {
-				continue
+		}
+		for _, t := range b.instances {
+			if t.Workload == w.Name && t.State != StateDraining {
+				regionOf(t.Driver, t.Region).Instances++
 			}
-			view.CurrentConcurrency += rs.Concurrency
-			view.Replicas = append(view.Replicas, rs)
+		}
+
+		for _, rk := range slices.Sorted(maps.Keys(regions)) {
+			view.CurrentConcurrency += regions[rk].Concurrency
+			view.Regions = append(view.Regions, *regions[rk])
 		}
 
 		// 客户端按容量加权分流
-		for i := range view.Replicas {
+		for i := range view.Regions {
 			if view.CurrentConcurrency > 0 {
-				view.Replicas[i].TrafficShare = float64(view.Replicas[i].Concurrency) / float64(view.CurrentConcurrency)
+				view.Regions[i].TrafficShare = float64(view.Regions[i].Concurrency) / float64(view.CurrentConcurrency)
 			}
 		}
 		views = append(views, view)

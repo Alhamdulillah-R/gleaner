@@ -35,7 +35,6 @@ type Instance struct {
 	Currency     string        `json:"currency"`
 	GatewayID    string        `json:"gateway_id,omitempty"`
 	Workload     string        `json:"workload,omitempty"`
-	Replica      string        `json:"replica,omitempty"`
 	// 这台跑着的服务版本
 	Revision     string `json:"revision,omitempty"`
 	ImageVersion string `json:"image_version,omitempty"`
@@ -125,13 +124,14 @@ type WorkloadStatus struct {
 	Instances         int `json:"instances"`
 	UpToDateInstances int `json:"up_to_date_instances"`
 	// 当前版本部署失败后停下的那次, 没有时为 nil
-	DeployFailure      *DeployFailure  `json:"deploy_failure"`
-	TargetConcurrency  int             `json:"target_concurrency"`
-	CurrentConcurrency int             `json:"current_concurrency"`
-	SLAP95Ms           int             `json:"sla_p95_ms"`
-	P95Ms              *float64        `json:"p95_ms"`
-	ThroughputPerS     *float64        `json:"throughput_per_s"`
-	Replicas           []ReplicaStatus `json:"replicas"`
+	DeployFailure      *DeployFailure `json:"deploy_failure"`
+	TargetConcurrency  int            `json:"target_concurrency"`
+	CurrentConcurrency int            `json:"current_concurrency"`
+	SLAP95Ms           int            `json:"sla_p95_ms"`
+	P95Ms              *float64       `json:"p95_ms"`
+	ThroughputPerS     *float64       `json:"throughput_per_s"`
+	// 方案和实际在各地域的分布, 按地域排
+	Regions []WorkloadRegion `json:"regions"`
 }
 
 /**
@@ -194,10 +194,13 @@ type Deploy struct {
 	Size int `json:"size"`
 }
 
-type ReplicaStatus struct {
-	Replica string `json:"replica"`
-	Region  string `json:"region,omitempty"`
-	// 方案里这个副本开的机型, 最多两种
+/**
+ * WorkloadRegion 是一个服务在一个地域的部分, 方案里有或者还有实例在跑的地域才列出来。
+ */
+type WorkloadRegion struct {
+	Driver string `json:"driver"`
+	Region string `json:"region"`
+	// 方案里这个地域开的机型, 最多两种, 方案不再用这个地域时为空
 	Machines     []PlannedMachine `json:"machines"`
 	Instances    int              `json:"instances"`
 	Concurrency  int              `json:"concurrency"`
@@ -241,7 +244,6 @@ type Plan struct {
 
 type PlanItem struct {
 	Workload     string `json:"workload"`
-	Replica      string `json:"replica"`
 	Driver       string `json:"driver"`
 	Region       string `json:"region"`
 	InstanceType string `json:"instance_type"`
@@ -398,11 +400,11 @@ type WorkloadSettings struct {
 	Port        int         `json:"port"`
 	HealthCheck HealthCheck `json:"health_check"`
 	// 每个并发槽位 (线程) 占多少核和内存, 每台机器扣掉一个系统核和 placement.reserved_memory_gib 后按这两个数装
-	CPUPerSlot        float64 `json:"cpu_per_slot"`
-	MemoryGiBPerSlot  float64 `json:"memory_gib_per_slot"`
-	TargetConcurrency int     `json:"target_concurrency"`
-	SLAP95Ms          int     `json:"sla_p95_ms"`
-	ReplicaBPeakShare float64 `json:"replica_b_peak_share"`
+	CPUPerSlot       float64 `json:"cpu_per_slot"`
+	MemoryGiBPerSlot float64 `json:"memory_gib_per_slot"`
+	// 所有地域合计的并发槽位数, brain 按有效成本在启用的地域之间分, 整个服务至少两台
+	TargetConcurrency int `json:"target_concurrency"`
+	SLAP95Ms          int `json:"sla_p95_ms"`
 }
 
 type HealthCheck struct {
@@ -609,9 +611,25 @@ type SizingRequest struct {
 type Sizing struct {
 	Driver string `json:"driver"`
 	// 有地域的机型目录还没查过或正在刷新, 或者还有机型在排队查价
-	Refreshing    bool           `json:"refreshing"`
-	PendingPrices int            `json:"pending_prices"`
-	Regions       []RegionSizing `json:"regions"`
+	Refreshing    bool `json:"refreshing"`
+	PendingPrices int  `json:"pending_prices"`
+	// 每个地域单独开的话怎么开
+	Regions []RegionSizing `json:"regions"`
+	// 所有地域合起来时 brain 会怎么分, 跟真实调度用的是同一个算法
+	Combined SizingPlan `json:"combined"`
+}
+
+/**
+ * SizingPlan 是总槽位数跨地域分配的结果, 每台机器带着自己的地域。
+ */
+type SizingPlan struct {
+	Feasible        bool           `json:"feasible"`
+	Reason          string         `json:"reason"`
+	Machines        []SizedMachine `json:"machines"`
+	Slots           int            `json:"slots"`
+	CostPerHour     float64        `json:"cost_per_hour"`
+	CostPerSlotHour float64        `json:"cost_per_slot_hour"`
+	Currency        string         `json:"currency"`
 }
 
 /**
@@ -632,6 +650,7 @@ type RegionSizing struct {
 }
 
 type SizedMachine struct {
+	Region           string   `json:"region"`
 	InstanceType     string   `json:"instance_type"`
 	Zone             string   `json:"zone"`
 	CPU              int      `json:"cpu"`

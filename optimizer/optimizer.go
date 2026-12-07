@@ -43,8 +43,6 @@ type Demand struct {
 	// 每台机器留给系统的内存, 系统核固定留 1 个
 	ReservedMemoryGiB float64
 	SLAP95            time.Duration
-	// B 副本要单独扛住的峰值比例, 0 表示不要 B
-	ReplicaBShare float64
 }
 
 /**
@@ -59,11 +57,10 @@ type State struct {
 }
 
 /**
- * Item 是方案里的一行: 某个服务的某个副本开几台什么机器, 一个副本最多两种机型。
+ * Item 是方案里的一行: 某个服务在某个地域开几台什么机器, 一个服务在一个地域最多两种机型。
  */
 type Item struct {
 	Workload     string
-	Replica      string
 	Driver       string
 	Region       string
 	InstanceType string

@@ -44,7 +44,6 @@ type terminateAction struct {
 
 type groupKey struct {
 	workload     string
-	replica      string
 	driver       string
 	region       string
 	instanceType string
@@ -170,7 +169,6 @@ func (b *Brain) adopt(ctx context.Context, driver string, ci cloud.Instance) {
 			InstanceType: ci.InstanceType,
 			State:        StateRegistering,
 			Workload:     ci.Tags["gleaner-workload"],
-			Replica:      ci.Tags["gleaner-replica"],
 			Revision:     ci.Tags["gleaner-revision"],
 			ImageVersion: ci.Tags["gleaner-image"],
 			Gleaner:      ci.Tags["gleaner-binary"],
@@ -309,7 +307,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 
 	planned := map[groupKey]bool{}
 	for _, item := range plan.Items {
-		planned[groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}] = true
+		planned[groupKey{item.Workload, item.Driver, item.Region, item.InstanceType}] = true
 	}
 
 	perHour := 0.0
@@ -321,7 +319,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		if t.terminating || t.drainRequested || t.State == StateDraining {
 			continue
 		}
-		k := groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}
+		k := groupKey{t.Workload, t.Driver, t.Region, t.InstanceType}
 		active[k] = append(active[k], t)
 
 		// 等着被换掉的不占地域名额, 不然换机型或换镜像时新机器开不出来, 旧机器又要等新机器 ready 才撤
@@ -420,13 +418,12 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 	}
 
 	wanted := map[groupKey]bool{}
-	satisfied := map[[2]string]bool{}
+	satisfied := map[string]bool{}
 	for _, item := range plan.Items {
-		k := groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}
+		k := groupKey{item.Workload, item.Driver, item.Region, item.InstanceType}
 		wanted[k] = true
-		wr := [2]string{item.Workload, item.Replica}
-		if _, seen := satisfied[wr]; !seen {
-			satisfied[wr] = true
+		if _, seen := satisfied[item.Workload]; !seen {
+			satisfied[item.Workload] = true
 		}
 
 		var fresh, freshReady, outdated []*tracked
@@ -441,7 +438,7 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			}
 		}
 		if len(freshReady) < item.Count {
-			satisfied[wr] = false
+			satisfied[item.Workload] = false
 		}
 
 		for range item.Count - len(fresh) {
@@ -478,8 +475,8 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 		}
 
 		w, exists := workloadSettings(s, k.workload)
-		unwanted := !exists || w.TargetConcurrency == 0 || (k.replica == "B" && w.ReplicaBPeakShare == 0)
-		done, planned := satisfied[[2]string{k.workload, k.replica}]
+		unwanted := !exists || w.TargetConcurrency == 0
+		done, planned := satisfied[k.workload]
 		if !unwanted && !(planned && done) {
 			continue
 		}
@@ -580,7 +577,6 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		Gateway:  a.gateway,
 		Token:    wire.NewToken(secret),
 		Workload: a.spec,
-		Replica:  a.item.Replica,
 		Slots:    a.item.Slots,
 		Gleaner:  b.binaries[builderPlatform].sha256,
 	})
@@ -599,7 +595,6 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		Tags: map[string]string{
 			"gleaner":          b.cfg.Name,
 			"gleaner-workload": a.item.Workload,
-			"gleaner-replica":  a.item.Replica,
 			"gleaner-revision": a.spec.Revision,
 			"gleaner-image":    a.imageVersion,
 			"gleaner-binary":   b.binaries[builderPlatform].sha256,
@@ -666,7 +661,6 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 			PricePerHour: a.offering.PricePerHour,
 			Currency:     a.offering.Currency,
 			Workload:     a.item.Workload,
-			Replica:      a.item.Replica,
 			Revision:     a.spec.Revision,
 			ImageVersion: a.imageVersion,
 			Gleaner:      b.binaries[builderPlatform].sha256,
@@ -681,12 +675,11 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		Region:     t.Region,
 		Workload:   t.Workload,
 		InstanceID: t.ID,
-		Message:    fmt.Sprintf("Launched %s %s in %s for %s replica %s.", t.InstanceType, t.ID, t.Zone, t.Workload, t.Replica),
+		Message:    fmt.Sprintf("Launched %s %s in %s for %s.", t.InstanceType, t.ID, t.Zone, t.Workload),
 		Data: mustJSON(map[string]any{
 			"instance_type":  t.InstanceType,
 			"zone":           t.Zone,
 			"price_per_hour": t.PricePerHour,
-			"replica":        t.Replica,
 		}),
 	})
 }
@@ -990,7 +983,6 @@ func demands(s Settings) []optimizer.Demand {
 			MemoryGiBPerSlot:  w.MemoryGiBPerSlot,
 			ReservedMemoryGiB: s.Placement.ReservedMemoryGiB,
 			SLAP95:            time.Duration(w.SLAP95Ms) * time.Millisecond,
-			ReplicaBShare:     w.ReplicaBPeakShare,
 		})
 	}
 	return list

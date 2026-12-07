@@ -1251,7 +1251,6 @@ components:
         currency: { type: string }
         gateway_id: { type: [string, "null"] }
         workload: { type: [string, "null"] }
-        replica: { type: [string, "null"], enum: [A, B, null] }
         revision:
           type: [string, "null"]
           description: Workload revision the worker runs; compare with WorkloadStatus.revision.
@@ -1304,7 +1303,7 @@ components:
 
     WorkloadStatus:
       type: object
-      required: [name, revision, instances, up_to_date_instances, deploy_failure, target_concurrency, current_concurrency, sla_p95_ms, replicas]
+      required: [name, revision, instances, up_to_date_instances, deploy_failure, target_concurrency, current_concurrency, sla_p95_ms, regions]
       properties:
         name: { type: string }
         revision:
@@ -1328,17 +1327,21 @@ components:
         sla_p95_ms: { type: integer }
         p95_ms: { type: [number, "null"] }
         throughput_per_s: { type: [number, "null"] }
-        replicas:
+        regions:
           type: array
+          description: |
+            Where the workload runs, sorted by driver and region. Lists every region the plan uses
+            or that still has instances of this workload, so a region being drained after the plan
+            moved away shows up with empty `machines`.
           items:
             type: object
-            required: [replica, machines, instances, concurrency, traffic_share]
+            required: [driver, region, machines, instances, concurrency, traffic_share]
             properties:
-              replica: { type: string, enum: [A, B] }
-              region: { type: [string, "null"] }
+              driver: { type: string }
+              region: { type: string }
               machines:
                 type: array
-                description: What the plan runs for this replica, at most two instance types.
+                description: What the plan runs in this region, at most two instance types; empty when the plan no longer uses it.
                 items:
                   type: object
                   required: [instance_type, count, slots]
@@ -1397,10 +1400,9 @@ components:
           type: array
           items:
             type: object
-            required: [workload, replica, driver, region, instance_type, current_count, desired_count, slots, cost_per_hour]
+            required: [workload, driver, region, instance_type, current_count, desired_count, slots, cost_per_hour]
             properties:
               workload: { type: string }
-              replica: { type: string, enum: [A, B] }
               driver: { type: string }
               region: { type: string }
               instance_type: { type: string }
@@ -1854,7 +1856,7 @@ components:
 
     WorkloadSettings:
       type: object
-      required: [name, script, script_name, env, artifacts, deploy_timeout_seconds, log_command, generation, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      required: [name, script, script_name, env, artifacts, deploy_timeout_seconds, log_command, generation, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms]
       properties:
         name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
         script:
@@ -1923,15 +1925,14 @@ components:
           type: integer
           minimum: 0
           description: |
-            Slots to run. A worker takes min((vCPUs - 1) / cpu_per_slot, (memory -
-            placement.reserved_memory_gib) / memory_gib_per_slot) slots, rounded down. The plan
-            uses at least two workers per replica and at most two instance types.
+            Total slots across all regions. A worker takes min((vCPUs - 1) / cpu_per_slot,
+            (memory - placement.reserved_memory_gib) / memory_gib_per_slot) slots, rounded down.
+            The brain splits the total over the enabled regions at the lowest effective cost
+            (spot price, reclaim rate, region preference weight, max_instances); it may put all
+            of it in one region. The plan rounds up to whole machines, never doubles for
+            redundancy, runs at least two workers for the whole workload, and uses at most two
+            instance types per region.
         sla_p95_ms: { type: integer, minimum: 1 }
-        replica_b_peak_share:
-          type: number
-          minimum: 0
-          maximum: 1
-          description: Share of peak concurrency replica B must carry alone while A recovers.
 
     SharedScript:
       type: object
@@ -2199,7 +2200,7 @@ components:
 
     Sizing:
       type: object
-      required: [driver, refreshing, pending_prices, regions]
+      required: [driver, refreshing, pending_prices, regions, combined]
       properties:
         driver: { type: string }
         refreshing:
@@ -2208,8 +2209,33 @@ components:
         pending_prices: { type: integer }
         regions:
           type: array
-          description: Feasible regions first, cheapest first.
+          description: Each region on its own, feasible first, cheapest first.
           items: { $ref: "#/components/schemas/RegionSizing" }
+        combined:
+          $ref: "#/components/schemas/SizingPlan"
+          description: |
+            The requested slots split over all listed regions by the same algorithm the brain
+            schedules with, `max_instances` applying to each region. Each machine carries its region.
+
+    SizingPlan:
+      type: object
+      required: [feasible, reason, machines, slots, cost_per_hour, cost_per_slot_hour, currency]
+      properties:
+        feasible: { type: boolean }
+        reason:
+          type: string
+          description: Why the slots do not fit, empty when they do.
+        machines:
+          type: array
+          items: { $ref: "#/components/schemas/SizedMachine" }
+        slots:
+          type: integer
+          description: Slots the machines take, at least the requested number when feasible.
+        cost_per_hour: { type: number }
+        cost_per_slot_hour:
+          type: number
+          description: cost_per_hour divided by the requested slots.
+        currency: { type: string }
 
     RegionSizing:
       type: object
@@ -2239,8 +2265,9 @@ components:
       allOf:
         - $ref: "#/components/schemas/MachineClass"
         - type: object
-          required: [instance_type, zone, cpu, memory_gib, count, slots, price_per_hour, interruption_rate]
+          required: [region, instance_type, zone, cpu, memory_gib, count, slots, price_per_hour, interruption_rate]
           properties:
+            region: { type: string }
             instance_type: { type: string }
             zone: { type: string }
             cpu: { type: integer }

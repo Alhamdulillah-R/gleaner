@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -525,6 +526,12 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		Driver:  req.Driver,
 		Regions: []RegionSizing{},
 	}
+	// 所有地域合起来再算一次, 就是 brain 真正会怎么分
+	combined := optimizer.State{
+		MaxInstances:    map[string]int{},
+		StabilityWeight: s.Placement.StabilityWeight,
+	}
+	offerings := map[string][]cloud.Offering{}
 	for _, region := range regions {
 		b.mu.Lock()
 		view := b.marketOf(req.Driver, region, func(off cloud.Offering) bool {
@@ -532,6 +539,10 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		}, false)
 		state := b.sizingState(s, req.Driver, region, req.MaxInstances, view.offerings)
 		b.mu.Unlock()
+
+		offerings[region] = view.offerings
+		combined.Candidates = append(combined.Candidates, state.Candidates...)
+		maps.Copy(combined.MaxInstances, state.MaxInstances)
 
 		resp.Refreshing = resp.Refreshing || view.refreshing || view.pending > 0
 		resp.PendingPrices += view.pending
@@ -553,25 +564,37 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 			rs.Reason = "no priced offering passes the machines policy"
 		}
 		for _, item := range plan.Items {
-			off := cheapestIn(view.offerings, item.InstanceType)
-			rs.Machines = append(rs.Machines, SizedMachine{
-				InstanceType:     item.InstanceType,
-				Zone:             off.Zone,
-				CPU:              off.CPU,
-				MemoryGiB:        off.MemoryGiB,
-				Count:            item.Count,
-				Slots:            item.Slots,
-				PricePerHour:     off.PricePerHour,
-				InterruptionRate: off.InterruptionRate,
-				MachineClass:     machineClass(off),
-			})
+			m, currency := sizedMachine(item, view.offerings)
+			rs.Machines = append(rs.Machines, m)
 			rs.Slots += item.Count * item.Slots
 			rs.CostPerHour += item.CostPerHour
-			rs.Currency = off.Currency
+			rs.Currency = currency
 		}
 		rs.CostPerSlotHour = rs.CostPerHour / float64(req.Slots)
 		resp.Regions = append(resp.Regions, rs)
 	}
+
+	plan, err := opt.Plan(r.Context(), combined, []optimizer.Demand{demand})
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	resp.Combined = SizingPlan{
+		Feasible: plan.Feasible && len(plan.Items) > 0,
+		Reason:   plan.InfeasibleReason,
+		Machines: []SizedMachine{},
+	}
+	if len(plan.Items) == 0 && resp.Combined.Reason == "" {
+		resp.Combined.Reason = "no priced offering passes the machines policy"
+	}
+	for _, item := range plan.Items {
+		m, currency := sizedMachine(item, offerings[item.Region])
+		resp.Combined.Machines = append(resp.Combined.Machines, m)
+		resp.Combined.Slots += item.Count * item.Slots
+		resp.Combined.CostPerHour += item.CostPerHour
+		resp.Combined.Currency = currency
+	}
+	resp.Combined.CostPerSlotHour = resp.Combined.CostPerHour / float64(req.Slots)
 
 	slices.SortFunc(resp.Regions, func(x, y RegionSizing) int {
 		if x.Feasible != y.Feasible {
@@ -583,6 +606,26 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		return cmp.Or(cmp.Compare(x.CostPerHour, y.CostPerHour), cmp.Compare(x.Region, y.Region))
 	})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+/**
+ * sizedMachine 把方案里的一行配上这个机型最便宜可用区的报价, 同时返回币种。
+ */
+func sizedMachine(item optimizer.Item, offerings []cloud.Offering) (SizedMachine, string) {
+	off := cheapestIn(offerings, item.InstanceType)
+	m := SizedMachine{
+		Region:           item.Region,
+		InstanceType:     item.InstanceType,
+		Zone:             off.Zone,
+		CPU:              off.CPU,
+		MemoryGiB:        off.MemoryGiB,
+		Count:            item.Count,
+		Slots:            item.Slots,
+		PricePerHour:     off.PricePerHour,
+		InterruptionRate: off.InterruptionRate,
+		MachineClass:     machineClass(off),
+	}
+	return m, off.Currency
 }
 
 func (b *Brain) handleListEvents(w http.ResponseWriter, r *http.Request) {

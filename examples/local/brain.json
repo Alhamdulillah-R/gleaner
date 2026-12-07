@@ -71,8 +71,7 @@
         "cpu_per_slot": 1,
         "memory_gib_per_slot": 0.5,
         "target_concurrency": 4,
-        "sla_p95_ms": 2000,
-        "replica_b_peak_share": 0
+        "sla_p95_ms": 2000
       }
     ],
     "images": [],

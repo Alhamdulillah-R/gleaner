@@ -45,8 +45,9 @@ five times more. Gleaner solves it once, so the service itself does not have to:
   it has, and a replacement boots from a pre-baked image.
 - **Placement is measured.** Gleaner chooses regions and machine types from observed
   throughput, p95 latency and reclaim rate, not from spec sheets.
-- **Risk is spread on purpose.** Each service runs as two replicas in regions whose
-  reclaims are uncorrelated. One replica is sized to carry the peak while the other recovers.
+- **Capacity goes where it is cheapest.** A service asks for a total number of slots; the
+  brain splits it over the enabled regions at the lowest effective cost, which already
+  prices in each machine type's reclaim rate. Every service runs on at least two machines.
 
 ## How it differs
 
@@ -278,8 +279,11 @@ A workload says what one slot (one concurrent request, one worker thread) needs:
 Every worker keeps one vCPU and `placement.reserved_memory_gib` for the system, so a
 16 vCPU, 16 GiB machine with 0.5 GiB reserved takes min(15 / 0.8, 15.5 / 0.6) = 18 slots.
 In each region the optimizer tries one instance type, or two types where the second tops
-up the first, with at least two machines so one reclaim never takes a whole replica down,
-and keeps the cheapest. On Alibaba Cloud spot prices measured on 2026-12-07:
+up the first, for every slot count up to the target. It then picks how many slots each
+region takes so the total effective cost is lowest, with at least two machines in all so
+one reclaim never takes the whole service down. Nothing forces a split: if one region is
+clearly cheapest, everything lands there; lower its `max_instances` or preference weight
+to push part of it elsewhere. On Alibaba Cloud spot prices measured on 2026-12-07:
 
 | Slots (0.8 vCPU, 0.6 GiB each) | cn-heyuan | cn-hangzhou |
 | --- | --- | --- |

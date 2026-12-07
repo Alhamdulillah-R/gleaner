@@ -118,7 +118,6 @@ func Run(ctx context.Context, driver string) error {
 		InstanceID:            id,
 		Token:                 ud.Token,
 		Workload:              ud.Workload.Name,
-		Replica:               ud.Replica,
 		HealthPath:            ud.Workload.HealthPath,
 		HealthIntervalSeconds: ud.Workload.HealthIntervalSeconds,
 		Capacity:              ud.Slots,

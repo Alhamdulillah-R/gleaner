@@ -112,8 +112,8 @@ Either way works; the script decides.
 
 A workload's `revision` is a hash of everything a worker runs: the script (after
 resolving `script_name`), `env`, the content of its artifacts, port, health check, deploy
-timeout and `generation`. When it changes, the workers update in place, one per group (a
-replica on one instance type in one region) at a time:
+timeout and `generation`. When it changes, the workers update in place, one per group (one
+instance type in one region) at a time:
 
 1. the gateway stops giving the worker new work and waits for its in-flight requests and
    sticky sessions to finish (instance state `updating`);

@@ -17,7 +17,7 @@ func init() {
 }
 
 /**
- * Cost 在每个地域里找总有效成本最低的机型组合, A / B 副本分开地域。
+ * Cost 把每个服务的目标并发在所有地域之间分配, 取总有效成本最低的开法, 整个服务至少两台。
  */
 type Cost struct{}
 
@@ -35,6 +35,16 @@ type part struct {
 	c     optimizer.Candidate
 	slots int
 	count int
+}
+
+/**
+ * spread 是一个服务跨地域的开法, 每个地域最多一个 mix。
+ */
+type spread struct {
+	mixes     []mix
+	cost      float64
+	instances int
+	slots     int
 }
 
 func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer.Demand) (optimizer.Plan, error) {
@@ -71,29 +81,16 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 			continue
 		}
 
-		a, ok := place(byRegion, regions, instanceCost, d, d.TargetConcurrency, "", state.MaxInstances, used)
+		sp, ok := place(byRegion, regions, instanceCost, d, state.MaxInstances, used)
 		if !ok {
-			reasons = append(reasons, fmt.Sprintf("no region has room for %s", d.Workload))
+			reasons = append(reasons, fmt.Sprintf("no room for two instances of %s", d.Workload))
 			continue
 		}
-		plan.Items = append(plan.Items, items(d, "A", a)...)
-		if a.slots < d.TargetConcurrency {
-			reasons = append(reasons, fmt.Sprintf("only room for %d of %d concurrency of %s", a.slots, d.TargetConcurrency, d.Workload))
+		for _, m := range sp.mixes {
+			plan.Items = append(plan.Items, items(d, m)...)
 		}
-
-		if d.ReplicaBShare <= 0 {
-			continue
-		}
-		need := int(math.Ceil(float64(d.TargetConcurrency) * d.ReplicaBShare))
-		aRegion := optimizer.RegionKey(a.parts[0].c.Driver, a.parts[0].c.Region)
-		b, ok := place(byRegion, regions, instanceCost, d, need, aRegion, state.MaxInstances, used)
-		if !ok {
-			reasons = append(reasons, fmt.Sprintf("replica B of %s needs a region other than %s", d.Workload, a.parts[0].c.Region))
-			continue
-		}
-		plan.Items = append(plan.Items, items(d, "B", b)...)
-		if b.slots < need {
-			reasons = append(reasons, fmt.Sprintf("replica B of %s only has room for %d of %d concurrency", d.Workload, b.slots, need))
+		if sp.slots < d.TargetConcurrency {
+			reasons = append(reasons, fmt.Sprintf("only room for %d of %d concurrency of %s", sp.slots, d.TargetConcurrency, d.Workload))
 		}
 	}
 
@@ -112,26 +109,24 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 }
 
 /**
- * place 在除 excludeRegion 外的地域里挑总有效成本最低、装得下 need 的组合;
- * 哪里都装不下时, 用能放下最多并发的地域把空位占满。一台都放不下时 ok 为 false。
+ * place 把 d 的目标并发分到各地域, 总有效成本最低, 合计至少两台, 每个地域不超过剩下的名额;
+ * 哪种分法都凑不够时, 取能放下最多并发里最便宜的。连两台都开不出来时 ok 为 false。
  */
 func place(
 	byRegion map[string][]optimizer.Candidate,
 	regions []string,
 	instanceCost map[string]float64,
 	d optimizer.Demand,
-	need int,
-	excludeRegion string,
 	maxInstances map[string]int,
 	used map[string]int,
-) (mix, bool) {
-	var best, partial *mix
-	bestRegion, partialRegion := "", ""
+) (spread, bool) {
+	need := d.TargetConcurrency
+
+	// best[s][n]: 已经看过的地域合计盖住 s 个并发 (s 封顶 need)、开了 n 台 (n 封顶 2) 时最便宜的分法
+	best := make([][3]*spread, need+1)
+	best[0][0] = &spread{}
 
 	for _, rk := range regions {
-		if rk == excludeRegion {
-			continue
-		}
 		room := maxInstances[rk] - used[rk]
 		if room <= 0 {
 			continue
@@ -147,98 +142,99 @@ func place(
 				parts = append(parts, part{c: c, slots: slots})
 			}
 		}
+		curve := regionCurve(cheapestPerSlots(parts, instanceCost), instanceCost, need, room)
 
-		m, ok := bestMix(parts, instanceCost, need, room)
-		if ok && (best == nil || better(m, *best)) {
-			best = &m
-			bestRegion = rk
+		next := make([][3]*spread, need+1)
+		for s := range best {
+			next[s] = best[s]
 		}
-
-		f, ok := fill(parts, instanceCost, room)
-		if ok && (partial == nil || f.slots > partial.slots || (f.slots == partial.slots && f.cost < partial.cost)) {
-			partial = &f
-			partialRegion = rk
+		for s := range best {
+			for n, prev := range best[s] {
+				if prev == nil {
+					continue
+				}
+				for k := 1; k <= need; k++ {
+					for _, m := range curve[k] {
+						if m == nil {
+							continue
+						}
+						to := min(need, s+k)
+						tn := min(2, n+m.instances)
+						cur := next[to][tn]
+						if cur != nil && prev.cost+m.cost > cur.cost+1e-9 {
+							continue
+						}
+						cand := prev.with(*m)
+						if cur == nil || cand.better(*cur) {
+							next[to][tn] = &cand
+						}
+					}
+				}
+			}
 		}
+		best = next
 	}
 
-	if best != nil {
-		used[bestRegion] += best.instances
-		return *best, true
+	for s := need; s > 0; s-- {
+		sp := best[s][2]
+		if sp == nil {
+			continue
+		}
+		for _, m := range sp.mixes {
+			rk := optimizer.RegionKey(m.parts[0].c.Driver, m.parts[0].c.Region)
+			used[rk] += m.instances
+		}
+		return *sp, true
 	}
-	if partial != nil {
-		used[partialRegion] += partial.instances
-		return *partial, true
-	}
-	return mix{}, false
+	return spread{}, false
 }
 
 /**
- * bestMix 在一个地域里枚举一种机型、或者两种机型的台数, 至少开两台、并发凑够 need, 取总有效成本最低的。
+ * regionCurve 算一个地域放下至少 k 个并发 (k = 1..need) 的最便宜开法: [0] 不限台数, [1] 至少两台, 没有开法的为 nil。
  */
-func bestMix(parts []part, instanceCost map[string]float64, need, room int) (mix, bool) {
-	// 至少两台, 一台被回收时不会整个副本归零
-	minInstances := 2
-	if room < minInstances {
-		return mix{}, false
-	}
-
-	parts = cheapestPerSlots(parts, instanceCost)
-	var best *mix
+func regionCurve(parts []part, instanceCost map[string]float64, need, room int) [][2]*mix {
+	// 先按刚好盖住的并发数 (封顶 need) 记最便宜的, 再从大往小取后缀最小值
+	exact := make([][2]*mix, need+1)
 	consider := func(m mix) {
-		if best == nil || better(m, *best) {
-			best = &m
-		}
-	}
-
-	for i, big := range parts {
-		n := max(minInstances, ceilDiv(need, big.slots))
-		if n <= room {
-			consider(newMix(instanceCost, part{c: big.c, slots: big.slots, count: n}))
-		}
-
-		// 大机型先开 a 台, 剩下的用另一种机型补齐
-		for a := 1; a*big.slots < need && a < room; a++ {
-			for j, small := range parts {
-				if j == i {
-					continue
-				}
-				b := ceilDiv(need-a*big.slots, small.slots)
-				if a+b > room {
-					continue
-				}
-				consider(newMix(instanceCost,
-					part{c: big.c, slots: big.slots, count: a},
-					part{c: small.c, slots: small.slots, count: b},
-				))
+		s := min(need, m.slots)
+		for i, enough := range []bool{true, m.instances >= 2} {
+			if enough && (exact[s][i] == nil || better(m, *exact[s][i])) {
+				exact[s][i] = &m
 			}
 		}
 	}
 
-	if best == nil {
-		return mix{}, false
-	}
-	return *best, true
-}
+	for i, big := range parts {
+		for a := 1; a <= min(room, max(2, ceilDiv(need, big.slots))); a++ {
+			consider(newMix(instanceCost, part{c: big.c, slots: big.slots, count: a}))
 
-/**
- * fill 用一个地域的空位能放下最多并发的单一机型占满空位, 装不下 need 时用。
- */
-func fill(parts []part, instanceCost map[string]float64, room int) (mix, bool) {
-	var best *mix
-	for _, p := range parts {
-		m := newMix(instanceCost, part{c: p.c, slots: p.slots, count: room})
-		if best == nil || m.slots > best.slots || (m.slots == best.slots && m.cost < best.cost) {
-			best = &m
+			// 大机型开 a 台, 剩下的用一种更小的机型补; 大机型已经够时也试补一台, 凑够两台可能比两台大的便宜
+			for _, small := range parts[i+1:] {
+				for b := 1; a+b <= room && (b == 1 || a*big.slots+(b-1)*small.slots < need); b++ {
+					consider(newMix(instanceCost,
+						part{c: big.c, slots: big.slots, count: a},
+						part{c: small.c, slots: small.slots, count: b},
+					))
+				}
+			}
 		}
 	}
-	if best == nil {
-		return mix{}, false
+
+	curve := make([][2]*mix, need+1)
+	var suffix [2]*mix
+	for s := need; s >= 1; s-- {
+		for i := range suffix {
+			if exact[s][i] != nil && (suffix[i] == nil || better(*exact[s][i], *suffix[i])) {
+				suffix[i] = exact[s][i]
+			}
+		}
+		curve[s] = suffix
 	}
-	return *best, true
+	return curve
 }
 
 /**
- * cheapestPerSlots 同样槽位数的机型只留有效成本最低的一个, 免得组合数白白翻倍。
+ * cheapestPerSlots 同样槽位数的机型只留有效成本最低的一个, 免得组合数白白翻倍; 按槽位数从大到小排。
  */
 func cheapestPerSlots(parts []part, instanceCost map[string]float64) []part {
 	best := map[int]part{}
@@ -270,6 +266,31 @@ func newMix(instanceCost map[string]float64, parts ...part) mix {
 	return m
 }
 
+func (sp spread) with(m mix) spread {
+	return spread{
+		mixes:     append(slices.Clone(sp.mixes), m),
+		cost:      sp.cost + m.cost,
+		instances: sp.instances + m.instances,
+		slots:     sp.slots + m.slots,
+	}
+}
+
+/**
+ * better 比两种分法: 总有效成本低的好, 一样时台数少的好, 再一样时用到的地域少的好。
+ */
+func (sp spread) better(o spread) bool {
+	if math.Abs(sp.cost-o.cost) > 1e-9 {
+		return sp.cost < o.cost
+	}
+	if sp.instances != o.instances {
+		return sp.instances < o.instances
+	}
+	if len(sp.mixes) != len(o.mixes) {
+		return len(sp.mixes) < len(o.mixes)
+	}
+	return spreadKey(sp) < spreadKey(o)
+}
+
 /**
  * better 比两种开法: 总有效成本低的好, 一样时台数少的好, 再一样时机型少的好。
  */
@@ -294,16 +315,23 @@ func mixKey(m mix) string {
 	return strings.Join(keys, ",")
 }
 
+func spreadKey(sp spread) string {
+	keys := make([]string, 0, len(sp.mixes))
+	for _, m := range sp.mixes {
+		keys = append(keys, mixKey(m))
+	}
+	return strings.Join(keys, ";")
+}
+
 func ceilDiv(a, b int) int {
 	return (a + b - 1) / b
 }
 
-func items(d optimizer.Demand, replica string, m mix) []optimizer.Item {
+func items(d optimizer.Demand, m mix) []optimizer.Item {
 	var list []optimizer.Item
 	for _, p := range m.parts {
 		list = append(list, optimizer.Item{
 			Workload:     d.Workload,
-			Replica:      replica,
 			Driver:       p.c.Driver,
 			Region:       p.c.Region,
 			InstanceType: p.c.InstanceType,

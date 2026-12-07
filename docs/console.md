@@ -34,7 +34,7 @@ The console is never on the request data path. If it is down, nothing else is af
 | Overview | Capacity vs target per workload, instance counts by state, spend now / today / this month against caps, month-end projection, active alerts | `GET /overview`, `GET /metrics?name=capacity`, live updates from `/events/stream` |
 | Gateways | Each regional gateway: status, last heartbeat, address, capacity, in-flight, workers by state | `GET /gateways`, `GET /gateways/{id}`, `GET /instances?gateway_id=` |
 | Instances | Table filterable by region, workload, state. Per row: zone, type, price, state, version, uptime, throughput, p95. Actions: drain, terminate | `GET /instances`, `POST /instances/{id}/drain`, `POST /instances/{id}/terminate` |
-| Workloads | Target vs current concurrency, SLA vs measured p95, where replicas A and B run and their traffic split | `GET /workloads` |
+| Workloads | Target vs current concurrency, SLA vs measured p95, how the slots are spread over regions and each region's traffic share | `GET /workloads` |
 | Placement | Candidate table with price, measured throughput, p95, reclaims per day, effective cost and status. Current plan with current vs desired counts. A what-if panel: edit weights or limits, preview the resulting plan, then save | `GET /placement/candidates`, `GET /placement/plan`, `POST /placement/preview`, `PUT /settings` |
 | Events | Timeline, filterable by type, region, instance. Reclaim recoveries show notice → drained → replacement ready, with total seconds and failed requests | `GET /events`, `/events/stream` |
 | Cost | Spend by day, region, instance type or workload over a chosen range, with month-end projection | `GET /cost`, `GET /metrics?name=spend_per_hour` |

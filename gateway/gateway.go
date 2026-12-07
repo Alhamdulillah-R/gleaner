@@ -309,11 +309,10 @@ func (g *Gateway) handleRegister(w http.ResponseWriter, r *http.Request) {
 			nonce: nonce,
 		}
 		g.workers[req.InstanceID] = wk
-		log.Printf("[Info] gateway: %s registered, %s replica %s at %s", req.InstanceID, req.Workload, req.Replica, req.Addr)
+		log.Printf("[Info] gateway: %s registered, %s at %s", req.InstanceID, req.Workload, req.Addr)
 	}
 
 	wk.report.Workload = req.Workload
-	wk.report.Replica = req.Replica
 	wk.report.Revision = req.Revision
 	wk.report.Addr = req.Addr
 	wk.report.Capacity = req.Capacity

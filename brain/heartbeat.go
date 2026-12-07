@@ -181,7 +181,6 @@ func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, n
 				NoticeAt:            noticeAt,
 			},
 			workload: t.Workload,
-			replica:  t.Replica,
 			region:   t.Region,
 		})
 	}
@@ -295,11 +294,11 @@ func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, n
 }
 
 /**
- * completeRecovery 把新 ready 的实例算作最早一次同服务同副本回收的替补, 调用方要持有 mu。
+ * completeRecovery 把新 ready 的实例算作最早一次同服务回收的替补, 调用方要持有 mu。
  */
 func (b *Brain) completeRecovery(t *tracked) {
 	for i, r := range b.recoveries {
-		if r.workload != t.Workload || r.replica != t.Replica || r.ReclaimedInstanceID == t.ID {
+		if r.workload != t.Workload || r.ReclaimedInstanceID == t.ID {
 			continue
 		}
 		if t.ReadyAt.Before(r.NoticeAt) {

@@ -34,7 +34,6 @@ type UserData struct {
 	// 一次性注册 token
 	Token    string        `json:"token"`
 	Workload workload.Spec `json:"workload"`
-	Replica  string        `json:"replica"`
 	// 这台机器能同时接的请求数, brain 按机型规格算好
 	Slots int `json:"slots"`
 	// 要跑的 gleaner 的 sha256, 镜像里的不是这个版本就先从 gateway 换
@@ -48,7 +47,6 @@ type RegisterRequest struct {
 	InstanceID string `json:"instance_id"`
 	Token      string `json:"token"`
 	Workload   string `json:"workload"`
-	Replica    string `json:"replica"`
 	// 这台跑着的服务版本
 	Revision string `json:"revision"`
 	// 服务的内网地址 host:port
@@ -249,7 +247,6 @@ const (
 type WorkerReport struct {
 	InstanceID string      `json:"instance_id"`
 	Workload   string      `json:"workload"`
-	Replica    string      `json:"replica"`
 	Revision   string      `json:"revision"`
 	State      WorkerState `json:"state"`
 	// 部署脚本失败时的错误和输出末尾

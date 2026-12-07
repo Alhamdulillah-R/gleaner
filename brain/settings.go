@@ -179,9 +179,6 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 		if w.SLAP95Ms < 1 {
 			bad("%s.sla_p95_ms must be at least 1", p)
 		}
-		if w.ReplicaBPeakShare < 0 || w.ReplicaBPeakShare > 1 {
-			bad("%s.replica_b_peak_share must be between 0 and 1", p)
-		}
 	}
 
 	images := map[string]bool{}
