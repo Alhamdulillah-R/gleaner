@@ -3,6 +3,7 @@ package optimizer
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -32,13 +33,16 @@ func (c Candidate) Key() string {
 }
 
 /**
- * Demand 是一个服务要的容量。
+ * Demand 是一个服务要的容量: 要多少个并发槽位, 每个槽位占多少核和内存。
  */
 type Demand struct {
-	Workload           string
-	TargetConcurrency  int
-	ConcurrencyPerCore int
-	SLAP95             time.Duration
+	Workload          string
+	TargetConcurrency int
+	CPUPerSlot        float64
+	MemoryGiBPerSlot  float64
+	// 每台机器留给系统的内存, 系统核固定留 1 个
+	ReservedMemoryGiB float64
+	SLAP95            time.Duration
 	// B 副本要单独扛住的峰值比例, 0 表示不要 B
 	ReplicaBShare float64
 }
@@ -55,7 +59,7 @@ type State struct {
 }
 
 /**
- * Item 是方案里的一行: 某个服务的某个副本开几台什么机器。
+ * Item 是方案里的一行: 某个服务的某个副本开几台什么机器, 一个副本最多两种机型。
  */
 type Item struct {
 	Workload     string
@@ -64,7 +68,9 @@ type Item struct {
 	Region       string
 	InstanceType string
 	Count        int
-	CostPerHour  float64
+	// 每台能接的并发
+	Slots       int
+	CostPerHour float64
 }
 
 /**
@@ -91,13 +97,17 @@ func RegionKey(driver, region string) string {
 }
 
 /**
- * Slots 是一台机器扣掉系统核后能同时接的请求数。
+ * Slots 是一台机器扣掉一个系统核和预留内存后, 按核和内存各自能放下的槽位数取小的那个。
  */
-func Slots(cpu, concurrencyPerCore int) int {
-	if cpu < 2 {
+func Slots(cpu int, memoryGiB float64, d Demand) int {
+	if cpu < 2 || d.CPUPerSlot <= 0 || d.MemoryGiBPerSlot <= 0 {
 		return 0
 	}
-	return (cpu - 1) * concurrencyPerCore
+
+	// 加一点余量, 免得 7/0.7 这种算成 9.999
+	byCPU := math.Floor(float64(cpu-1)/d.CPUPerSlot + 1e-9)
+	byMemory := math.Floor((memoryGiB-d.ReservedMemoryGiB)/d.MemoryGiBPerSlot + 1e-9)
+	return int(max(min(byCPU, byMemory), 0))
 }
 
 var (

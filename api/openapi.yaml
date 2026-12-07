@@ -254,6 +254,30 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /placement/sizing:
+    post:
+      tags: [placement]
+      summary: Cheapest machines for a number of slots in each chosen region
+      description: |
+        Runs the configured optimizer on every region in the request, enabled or not, with
+        the offerings the `machines` policy (or the one in the request) allows. Each region
+        gets at least two instances of at most two instance types. Prices are read in the
+        background like the price comparison: poll while `refreshing` is true.
+      operationId: sizeMachines
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SizingRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sizing" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
   /events:
     get:
       tags: [events]
@@ -1011,11 +1035,22 @@ components:
           type: array
           items:
             type: object
-            required: [replica, instances, concurrency, traffic_share]
+            required: [replica, machines, instances, concurrency, traffic_share]
             properties:
               replica: { type: string, enum: [A, B] }
               region: { type: [string, "null"] }
-              instance_type: { type: [string, "null"] }
+              machines:
+                type: array
+                description: What the plan runs for this replica, at most two instance types.
+                items:
+                  type: object
+                  required: [instance_type, count, slots]
+                  properties:
+                    instance_type: { type: string }
+                    count: { type: integer }
+                    slots:
+                      type: integer
+                      description: Concurrency one instance takes.
               instances: { type: integer }
               concurrency: { type: integer }
               traffic_share:
@@ -1065,7 +1100,7 @@ components:
           type: array
           items:
             type: object
-            required: [workload, replica, driver, region, instance_type, current_count, desired_count, cost_per_hour]
+            required: [workload, replica, driver, region, instance_type, current_count, desired_count, slots, cost_per_hour]
             properties:
               workload: { type: string }
               replica: { type: string, enum: [A, B] }
@@ -1074,6 +1109,9 @@ components:
               instance_type: { type: string }
               current_count: { type: integer }
               desired_count: { type: integer }
+              slots:
+                type: integer
+                description: Concurrency one instance takes; 0 for groups outside the plan.
               cost_per_hour: { type: number }
 
     EventType:
@@ -1366,7 +1404,7 @@ components:
 
     PlacementSettings:
       type: object
-      required: [optimizer, stability_weight, benchmark_minutes]
+      required: [optimizer, stability_weight, benchmark_minutes, reserved_memory_gib]
       properties:
         optimizer:
           type: string
@@ -1380,6 +1418,10 @@ components:
           type: integer
           minimum: 1
           description: How long a new (region, instance type) runs before it gets real traffic.
+        reserved_memory_gib:
+          type: number
+          minimum: 0
+          description: Memory each worker keeps for the system. One vCPU is always kept too.
 
     MachinePolicy:
       type: object
@@ -1418,7 +1460,7 @@ components:
 
     WorkloadSettings:
       type: object
-      required: [name, kind, version, port, health_check, concurrency_per_core, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      required: [name, kind, version, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
       properties:
         name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
         kind:
@@ -1443,8 +1485,21 @@ components:
           properties:
             path: { type: string, examples: [/healthz] }
             interval_seconds: { type: integer, minimum: 1 }
-        concurrency_per_core: { type: integer, minimum: 1 }
-        target_concurrency: { type: integer, minimum: 0 }
+        cpu_per_slot:
+          type: number
+          exclusiveMinimum: 0
+          description: vCPUs one slot (one concurrent request, one worker thread) needs, such as 0.8.
+        memory_gib_per_slot:
+          type: number
+          exclusiveMinimum: 0
+          description: Memory one slot needs, such as 0.6.
+        target_concurrency:
+          type: integer
+          minimum: 0
+          description: |
+            Slots to run. A worker takes min((vCPUs - 1) / cpu_per_slot, (memory -
+            placement.reserved_memory_gib) / memory_gib_per_slot) slots, rounded down. The plan
+            uses at least two workers per replica and at most two instance types.
         sla_p95_ms: { type: integer, minimum: 1 }
         replica_b_peak_share:
           type: number
@@ -1690,6 +1745,88 @@ components:
             - $ref: "#/components/schemas/GatewayQuote"
             - type: "null"
         gateway_error: { type: string }
+
+    SizingRequest:
+      type: object
+      required: [driver, regions, cpu_per_slot, memory_gib_per_slot, slots, max_instances, machines]
+      properties:
+        driver: { type: string }
+        regions:
+          type: array
+          description: Regions to size in; empty means the driver's regions in the settings.
+          items: { type: string }
+        cpu_per_slot: { type: number, exclusiveMinimum: 0 }
+        memory_gib_per_slot: { type: number, exclusiveMinimum: 0 }
+        slots: { type: integer, minimum: 1 }
+        max_instances:
+          type: integer
+          minimum: 2
+          description: Most instances in one region.
+        machines:
+          description: Policy to size with; null uses the settings.
+          oneOf:
+            - $ref: "#/components/schemas/MachinePolicy"
+            - type: "null"
+
+    Sizing:
+      type: object
+      required: [driver, refreshing, pending_prices, regions]
+      properties:
+        driver: { type: string }
+        refreshing:
+          type: boolean
+          description: Catalogs are being read or prices are still queued; poll again in a few seconds.
+        pending_prices: { type: integer }
+        regions:
+          type: array
+          description: Feasible regions first, cheapest first.
+          items: { $ref: "#/components/schemas/RegionSizing" }
+
+    RegionSizing:
+      type: object
+      required: [region, feasible, reason, machines, slots, cost_per_hour, cost_per_slot_hour, currency, error]
+      properties:
+        region: { type: string }
+        feasible: { type: boolean }
+        reason:
+          type: string
+          description: Why the slots do not fit, empty when they do.
+        machines:
+          type: array
+          items: { $ref: "#/components/schemas/SizedMachine" }
+        slots:
+          type: integer
+          description: Slots the machines take, at least the requested number when feasible.
+        cost_per_hour: { type: number }
+        cost_per_slot_hour:
+          type: number
+          description: cost_per_hour divided by the requested slots.
+        currency: { type: string }
+        error:
+          type: string
+          description: Why the region's catalog could not be read, empty when it could.
+
+    SizedMachine:
+      allOf:
+        - $ref: "#/components/schemas/MachineClass"
+        - type: object
+          required: [instance_type, zone, cpu, memory_gib, count, slots, price_per_hour, interruption_rate]
+          properties:
+            instance_type: { type: string }
+            zone: { type: string }
+            cpu: { type: integer }
+            memory_gib: { type: number }
+            count: { type: integer }
+            slots:
+              type: integer
+              description: Slots one instance takes.
+            price_per_hour:
+              type: number
+              description: Spot price of one instance.
+            interruption_rate:
+              type: [number, "null"]
+              minimum: 0
+              maximum: 1
 
     PriceComparison:
       type: object

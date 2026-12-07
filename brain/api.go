@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/optimizer"
 	"github.com/Alhamdulillah-R/gleaner/wire"
 )
@@ -38,6 +39,7 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("GET /placement/candidates", b.handleListCandidates)
 	api.HandleFunc("GET /placement/plan", b.handleGetPlan)
 	api.HandleFunc("POST /placement/preview", b.handlePreviewPlan)
+	api.HandleFunc("POST /placement/sizing", b.handleSizing)
 	api.HandleFunc("GET /events", b.handleListEvents)
 	api.HandleFunc("GET /events/stream", b.handleStreamEvents)
 	api.HandleFunc("GET /cost", b.handleGetCost)
@@ -403,6 +405,135 @@ func (b *Brain) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, view)
+}
+
+func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
+	var req SizingRequest
+	if !decodeJSON(w, r, &req, true) {
+		return
+	}
+
+	p, ok := b.providers[req.Driver]
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("driver %q is not configured", req.Driver))
+		return
+	}
+	if req.CPUPerSlot <= 0 || req.MemoryGiBPerSlot <= 0 || req.Slots < 1 || req.MaxInstances < 2 {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "cpu_per_slot and memory_gib_per_slot must be above 0, slots at least 1 and max_instances at least 2")
+		return
+	}
+	if req.Machines != nil {
+		err := errors.Join(validateMachines(*req.Machines)...)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+			return
+		}
+	}
+
+	available, err := p.Regions(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
+		return
+	}
+	for _, region := range req.Regions {
+		if !slices.Contains(available, region) {
+			writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("region %q is not one of %s's regions", region, req.Driver))
+			return
+		}
+	}
+
+	b.mu.Lock()
+	s := b.settings
+	b.mu.Unlock()
+
+	opt, err := optimizer.Open(s.Placement.Optimizer)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+
+	policy := s.Machines
+	if req.Machines != nil {
+		policy = *req.Machines
+	}
+	regions := req.Regions
+	if len(regions) == 0 {
+		for _, rs := range s.Regions {
+			if rs.Driver == req.Driver {
+				regions = append(regions, rs.Region)
+			}
+		}
+	}
+	demand := optimizer.Demand{
+		Workload:          "sizing",
+		TargetConcurrency: req.Slots,
+		CPUPerSlot:        req.CPUPerSlot,
+		MemoryGiBPerSlot:  req.MemoryGiBPerSlot,
+		ReservedMemoryGiB: s.Placement.ReservedMemoryGiB,
+	}
+
+	resp := Sizing{
+		Driver:  req.Driver,
+		Regions: []RegionSizing{},
+	}
+	for _, region := range regions {
+		b.mu.Lock()
+		view := b.marketOf(req.Driver, region, func(off cloud.Offering) bool {
+			return off.Launchable && policy.rejects(off) == ""
+		}, false)
+		state := b.sizingState(s, req.Driver, region, req.MaxInstances, view.offerings)
+		b.mu.Unlock()
+
+		resp.Refreshing = resp.Refreshing || view.refreshing || view.pending > 0
+		resp.PendingPrices += view.pending
+
+		rs := RegionSizing{
+			Region:   region,
+			Machines: []SizedMachine{},
+			Error:    view.err,
+		}
+		plan, err := opt.Plan(r.Context(), state, []optimizer.Demand{demand})
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
+
+		rs.Feasible = plan.Feasible && len(plan.Items) > 0
+		rs.Reason = plan.InfeasibleReason
+		if len(plan.Items) == 0 && rs.Reason == "" {
+			rs.Reason = "no priced offering passes the machines policy"
+		}
+		for _, item := range plan.Items {
+			off := cheapestIn(view.offerings, item.InstanceType)
+			rs.Machines = append(rs.Machines, SizedMachine{
+				InstanceType:     item.InstanceType,
+				Zone:             off.Zone,
+				CPU:              off.CPU,
+				MemoryGiB:        off.MemoryGiB,
+				Count:            item.Count,
+				Slots:            item.Slots,
+				PricePerHour:     off.PricePerHour,
+				InterruptionRate: off.InterruptionRate,
+				MachineClass:     machineClass(off),
+			})
+			rs.Slots += item.Count * item.Slots
+			rs.CostPerHour += item.CostPerHour
+			rs.Currency = off.Currency
+		}
+		rs.CostPerSlotHour = rs.CostPerHour / float64(req.Slots)
+		resp.Regions = append(resp.Regions, rs)
+	}
+
+	slices.SortFunc(resp.Regions, func(x, y RegionSizing) int {
+		if x.Feasible != y.Feasible {
+			if x.Feasible {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(x.CostPerHour, y.CostPerHour), cmp.Compare(x.Region, y.Region))
+	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (b *Brain) handleListEvents(w http.ResponseWriter, r *http.Request) {

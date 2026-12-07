@@ -23,7 +23,6 @@ type Spec struct {
 	Port                  int    `json:"port"`
 	HealthPath            string `json:"health_path"`
 	HealthIntervalSeconds int    `json:"health_interval_seconds"`
-	ConcurrencyPerCore    int    `json:"concurrency_per_core"`
 }
 
 /**

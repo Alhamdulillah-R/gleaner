@@ -191,9 +191,11 @@ func recipeOf(version string) string {
  */
 func (b *Brain) provisionRegions(ctx context.Context) {
 	b.mu.Lock()
+	// 能建网络和做镜像的 driver, external 地域也由 brain 做镜像, 只是不开 gateway
+	managed := b.managedDrivers()
 	var start []RegionSettings
 	for _, r := range b.settings.Regions {
-		if !r.Enabled || r.Gateway.Mode != "managed" {
+		if !r.Enabled || !slices.Contains(managed, r.Driver) {
 			continue
 		}
 
@@ -233,7 +235,7 @@ func (b *Brain) regionReady(r RegionSettings, j *regionJob) bool {
 		}
 		return false
 	}
-	if b.managedGatewayOf(r.Driver, r.Region) != nil {
+	if r.Gateway.Mode != "managed" || b.managedGatewayOf(r.Driver, r.Region) != nil {
 		return true
 	}
 	// 不许自动买时只让任务跑一次, 把原因报出来
@@ -306,8 +308,13 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 		setStage("Creating the network.")
 		started := time.Now()
 
+		var ports []int
+		if r.Gateway.Mode == "managed" {
+			ports = []int{gatewayPublicPort}
+		}
+
 		var err error
-		zones, err = provisioner.EnsureNetwork(ctx, r.Region, []int{gatewayPublicPort})
+		zones, err = provisioner.EnsureNetwork(ctx, r.Region, ports)
 		if err != nil {
 			fail("network", err)
 			return
@@ -405,11 +412,11 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 	blocked := j.purchaseBlocked()
 	boughtAt := j.boughtAt
 	b.mu.Unlock()
-	if !have && blocked {
+	if r.Gateway.Mode == "managed" && !have && blocked {
 		fail("gateway", fmt.Errorf("a gateway bought at %s is gone; not buying another one within 24 hours, check the instance in the cloud console", boughtAt.UTC().Format(time.RFC3339)))
 		return
 	}
-	if !have {
+	if r.Gateway.Mode == "managed" && !have {
 		setStage("Buying the gateway.")
 		err := b.launchGateway(ctx, r, imageID, zones)
 		if err != nil {

@@ -35,6 +35,8 @@ type UserData struct {
 	Token    string        `json:"token"`
 	Workload workload.Spec `json:"workload"`
 	Replica  string        `json:"replica"`
+	// 这台机器能同时接的请求数, brain 按机型规格算好
+	Slots int `json:"slots"`
 }
 
 /**

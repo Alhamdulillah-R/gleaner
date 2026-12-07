@@ -95,39 +95,11 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 	if s.Placement.BenchmarkMinutes < 1 {
 		bad("placement.benchmark_minutes must be at least 1")
 	}
+	if s.Placement.ReservedMemoryGiB < 0 {
+		bad("placement.reserved_memory_gib must not be negative")
+	}
 
-	m := s.Machines
-	for _, level := range m.FamilyLevels {
-		if !slices.Contains(familyLevels, level) {
-			bad("machines.family_levels: %q is not one of %v", level, familyLevels)
-		}
-	}
-	if m.Arch != "" && m.Arch != "amd64" && m.Arch != "arm64" {
-		bad("machines.arch must be amd64, arm64 or empty")
-	}
-	if m.MinCPU < 0 {
-		bad("machines.min_cpu must not be negative")
-	}
-	if m.MaxCPU != 0 && m.MaxCPU < max(m.MinCPU, 2) {
-		bad("machines.max_cpu must be 0 or at least min_cpu and 2")
-	}
-	if m.MaxInterruptionRate != nil && (*m.MaxInterruptionRate < 0 || *m.MaxInterruptionRate > 1) {
-		bad("machines.max_interruption_rate must be between 0 and 1 or null")
-	}
-	switch m.ListMode {
-	case "allow":
-		if len(m.List) == 0 {
-			bad("machines.list must not be empty in allow mode")
-		}
-	case "deny":
-	default:
-		bad("machines.list_mode must be allow or deny")
-	}
-	for i, entry := range m.List {
-		if strings.TrimSpace(entry) == "" || slices.Contains(m.List[:i], entry) {
-			bad("machines.list[%d] %q is empty or listed twice", i, entry)
-		}
-	}
+	errs = append(errs, validateMachines(s.Machines)...)
 
 	namePattern := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	names := map[string]bool{}
@@ -159,8 +131,11 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 		if w.HealthCheck.IntervalSeconds < 1 {
 			bad("%s.health_check.interval_seconds must be at least 1", p)
 		}
-		if w.ConcurrencyPerCore < 1 {
-			bad("%s.concurrency_per_core must be at least 1", p)
+		if w.CPUPerSlot <= 0 {
+			bad("%s.cpu_per_slot must be above 0", p)
+		}
+		if w.MemoryGiBPerSlot <= 0 {
+			bad("%s.memory_gib_per_slot must be above 0", p)
 		}
 		if w.TargetConcurrency < 0 {
 			bad("%s.target_concurrency must not be negative", p)
@@ -193,6 +168,49 @@ func validateSettings(s SettingsBody, drivers []string, managedDrivers []string)
 	}
 
 	return errors.Join(errs...)
+}
+
+/**
+ * validateMachines 检查选机规则, 返回所有问题。
+ */
+func validateMachines(m MachinePolicy) []error {
+	var errs []error
+	bad := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf(format, args...))
+	}
+
+	for _, level := range m.FamilyLevels {
+		if !slices.Contains(familyLevels, level) {
+			bad("machines.family_levels: %q is not one of %v", level, familyLevels)
+		}
+	}
+	if m.Arch != "" && m.Arch != "amd64" && m.Arch != "arm64" {
+		bad("machines.arch must be amd64, arm64 or empty")
+	}
+	if m.MinCPU < 0 {
+		bad("machines.min_cpu must not be negative")
+	}
+	if m.MaxCPU != 0 && m.MaxCPU < max(m.MinCPU, 2) {
+		bad("machines.max_cpu must be 0 or at least min_cpu and 2")
+	}
+	if m.MaxInterruptionRate != nil && (*m.MaxInterruptionRate < 0 || *m.MaxInterruptionRate > 1) {
+		bad("machines.max_interruption_rate must be between 0 and 1 or null")
+	}
+	switch m.ListMode {
+	case "allow":
+		if len(m.List) == 0 {
+			bad("machines.list must not be empty in allow mode")
+		}
+	case "deny":
+	default:
+		bad("machines.list_mode must be allow or deny")
+	}
+	for i, entry := range m.List {
+		if strings.TrimSpace(entry) == "" || slices.Contains(m.List[:i], entry) {
+			bad("machines.list[%d] %q is empty or listed twice", i, entry)
+		}
+	}
+	return errs
 }
 
 /**
@@ -252,7 +270,6 @@ func workloadSpec(w WorkloadSettings) workload.Spec {
 		Port:                  w.Port,
 		HealthPath:            w.HealthCheck.Path,
 		HealthIntervalSeconds: w.HealthCheck.IntervalSeconds,
-		ConcurrencyPerCore:    w.ConcurrencyPerCore,
 	}
 }
 

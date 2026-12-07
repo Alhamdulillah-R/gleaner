@@ -115,12 +115,20 @@ type WorkloadStatus struct {
 }
 
 type ReplicaStatus struct {
-	Replica      string  `json:"replica"`
-	Region       string  `json:"region,omitempty"`
-	InstanceType string  `json:"instance_type,omitempty"`
-	Instances    int     `json:"instances"`
-	Concurrency  int     `json:"concurrency"`
-	TrafficShare float64 `json:"traffic_share"`
+	Replica string `json:"replica"`
+	Region  string `json:"region,omitempty"`
+	// 方案里这个副本开的机型, 最多两种
+	Machines     []PlannedMachine `json:"machines"`
+	Instances    int              `json:"instances"`
+	Concurrency  int              `json:"concurrency"`
+	TrafficShare float64          `json:"traffic_share"`
+}
+
+type PlannedMachine struct {
+	InstanceType string `json:"instance_type"`
+	Count        int    `json:"count"`
+	// 每台能接的并发
+	Slots int `json:"slots"`
 }
 
 type Candidate struct {
@@ -152,14 +160,16 @@ type Plan struct {
 }
 
 type PlanItem struct {
-	Workload     string  `json:"workload"`
-	Replica      string  `json:"replica"`
-	Driver       string  `json:"driver"`
-	Region       string  `json:"region"`
-	InstanceType string  `json:"instance_type"`
-	CurrentCount int     `json:"current_count"`
-	DesiredCount int     `json:"desired_count"`
-	CostPerHour  float64 `json:"cost_per_hour"`
+	Workload     string `json:"workload"`
+	Replica      string `json:"replica"`
+	Driver       string `json:"driver"`
+	Region       string `json:"region"`
+	InstanceType string `json:"instance_type"`
+	CurrentCount int    `json:"current_count"`
+	DesiredCount int    `json:"desired_count"`
+	// 每台能接的并发, 方案外的组为 0
+	Slots       int     `json:"slots"`
+	CostPerHour float64 `json:"cost_per_hour"`
 }
 
 type Event struct {
@@ -258,6 +268,8 @@ type PlacementSettings struct {
 	Optimizer        string  `json:"optimizer"`
 	StabilityWeight  float64 `json:"stability_weight"`
 	BenchmarkMinutes int     `json:"benchmark_minutes"`
+	// 每台 worker 留给系统的内存, 不算进服务的槽位
+	ReservedMemoryGiB float64 `json:"reserved_memory_gib"`
 }
 
 /**
@@ -280,17 +292,19 @@ type MachinePolicy struct {
 }
 
 type WorkloadSettings struct {
-	Name               string      `json:"name"`
-	Kind               string      `json:"kind"`
-	Image              string      `json:"image,omitempty"`
-	Command            []string    `json:"command,omitempty"`
-	Version            string      `json:"version"`
-	Port               int         `json:"port"`
-	HealthCheck        HealthCheck `json:"health_check"`
-	ConcurrencyPerCore int         `json:"concurrency_per_core"`
-	TargetConcurrency  int         `json:"target_concurrency"`
-	SLAP95Ms           int         `json:"sla_p95_ms"`
-	ReplicaBPeakShare  float64     `json:"replica_b_peak_share"`
+	Name        string      `json:"name"`
+	Kind        string      `json:"kind"`
+	Image       string      `json:"image,omitempty"`
+	Command     []string    `json:"command,omitempty"`
+	Version     string      `json:"version"`
+	Port        int         `json:"port"`
+	HealthCheck HealthCheck `json:"health_check"`
+	// 每个并发槽位 (线程) 占多少核和内存, 每台机器扣掉一个系统核和 placement.reserved_memory_gib 后按这两个数装
+	CPUPerSlot        float64 `json:"cpu_per_slot"`
+	MemoryGiBPerSlot  float64 `json:"memory_gib_per_slot"`
+	TargetConcurrency int     `json:"target_concurrency"`
+	SLAP95Ms          int     `json:"sla_p95_ms"`
+	ReplicaBPeakShare float64 `json:"replica_b_peak_share"`
 	// 做镜像时以 root 跑的 shell, 装这个服务要的东西
 	Setup string `json:"setup,omitempty"`
 }
@@ -478,6 +492,59 @@ type RegionPrice struct {
 	Error        string        `json:"error"`
 	Gateway      *GatewayQuote `json:"gateway"`
 	GatewayError string        `json:"gateway_error"`
+}
+
+/**
+ * SizingRequest 是「配机器」的输入: 每个槽位的规格、要多少个, 在哪些地域里算。
+ */
+type SizingRequest struct {
+	Driver string `json:"driver"`
+	// 空表示 settings 里这个 driver 的地域
+	Regions          []string `json:"regions"`
+	CPUPerSlot       float64  `json:"cpu_per_slot"`
+	MemoryGiBPerSlot float64  `json:"memory_gib_per_slot"`
+	Slots            int      `json:"slots"`
+	// 每个地域最多开几台
+	MaxInstances int `json:"max_instances"`
+	// 不给时用 settings 里的
+	Machines *MachinePolicy `json:"machines"`
+}
+
+type Sizing struct {
+	Driver string `json:"driver"`
+	// 有地域的机型目录还没查过或正在刷新, 或者还有机型在排队查价
+	Refreshing    bool           `json:"refreshing"`
+	PendingPrices int            `json:"pending_prices"`
+	Regions       []RegionSizing `json:"regions"`
+}
+
+/**
+ * RegionSizing 是一个地域里最便宜的开法。
+ */
+type RegionSizing struct {
+	Region   string         `json:"region"`
+	Feasible bool           `json:"feasible"`
+	Reason   string         `json:"reason"`
+	Machines []SizedMachine `json:"machines"`
+	// 合计能接的并发
+	Slots       int     `json:"slots"`
+	CostPerHour float64 `json:"cost_per_hour"`
+	// 每个槽位每小时的价格, 按要的槽位数摊
+	CostPerSlotHour float64 `json:"cost_per_slot_hour"`
+	Currency        string  `json:"currency"`
+	Error           string  `json:"error"`
+}
+
+type SizedMachine struct {
+	InstanceType     string   `json:"instance_type"`
+	Zone             string   `json:"zone"`
+	CPU              int      `json:"cpu"`
+	MemoryGiB        float64  `json:"memory_gib"`
+	Count            int      `json:"count"`
+	Slots            int      `json:"slots"`
+	PricePerHour     float64  `json:"price_per_hour"`
+	InterruptionRate *float64 `json:"interruption_rate"`
+	MachineClass
 }
 
 type PriceComparison struct {

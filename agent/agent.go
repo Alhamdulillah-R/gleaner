@@ -56,6 +56,9 @@ func Run(ctx context.Context, driver string) error {
 	if cores < 1 {
 		return fmt.Errorf("agent: need at least 2 vCPUs, have %d", runtime.NumCPU())
 	}
+	if ud.Slots < 1 {
+		return fmt.Errorf("agent: user data gives %d slots, need at least 1", ud.Slots)
+	}
 
 	running, err := w.Start(ctx, ud.Workload, cores)
 	if err != nil {
@@ -88,7 +91,7 @@ func Run(ctx context.Context, driver string) error {
 		Addr:                  net.JoinHostPort(ip, strconv.Itoa(running.Port())),
 		HealthPath:            ud.Workload.HealthPath,
 		HealthIntervalSeconds: ud.Workload.HealthIntervalSeconds,
-		Capacity:              cores * ud.Workload.ConcurrencyPerCore,
+		Capacity:              ud.Slots,
 	}
 
 	log.Printf("[Info] agent %s: %s %s on %s with %d cores, gateway %s", id, ud.Workload.Name, ud.Workload.Version, register.Addr, cores, ud.Gateway)

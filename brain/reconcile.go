@@ -527,6 +527,7 @@ func (b *Brain) launch(ctx context.Context, a launchAction) {
 		Token:    wire.NewToken(secret),
 		Workload: a.spec,
 		Replica:  a.item.Replica,
+		Slots:    a.item.Slots,
 	})
 	if err != nil {
 		log.Printf("[Error] brain: encode user data: %v", err)
@@ -827,11 +828,13 @@ func demands(s Settings) []optimizer.Demand {
 	var list []optimizer.Demand
 	for _, w := range s.Workloads {
 		list = append(list, optimizer.Demand{
-			Workload:           w.Name,
-			TargetConcurrency:  w.TargetConcurrency,
-			ConcurrencyPerCore: w.ConcurrencyPerCore,
-			SLAP95:             time.Duration(w.SLAP95Ms) * time.Millisecond,
-			ReplicaBShare:      w.ReplicaBPeakShare,
+			Workload:          w.Name,
+			TargetConcurrency: w.TargetConcurrency,
+			CPUPerSlot:        w.CPUPerSlot,
+			MemoryGiBPerSlot:  w.MemoryGiBPerSlot,
+			ReservedMemoryGiB: s.Placement.ReservedMemoryGiB,
+			SLAP95:            time.Duration(w.SLAP95Ms) * time.Millisecond,
+			ReplicaBShare:     w.ReplicaBPeakShare,
 		})
 	}
 	return list

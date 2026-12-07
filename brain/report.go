@@ -75,6 +75,60 @@ func (b *Brain) regionCandidates(s Settings) []regionCandidate {
 }
 
 /**
+ * sizingState 把一个地域的报价转成 optimizer 的输入, 每个机型取最便宜的可用区; 调用方要持有 mu。
+ */
+func (b *Brain) sizingState(s Settings, driver, region string, maxInstances int, offerings []cloud.Offering) optimizer.State {
+	rk := optimizer.RegionKey(driver, region)
+	state := optimizer.State{
+		MaxInstances:    map[string]int{rk: maxInstances},
+		StabilityWeight: s.Placement.StabilityWeight,
+	}
+
+	weight := 1.0
+	rs, ok := regionSettings(s, driver, region)
+	if ok {
+		weight = rs.PreferenceWeight
+	}
+	rates := b.reclaimRates()
+
+	best := map[string]cloud.Offering{}
+	for _, off := range offerings {
+		prev, ok := best[off.InstanceType]
+		if !ok || off.PricePerHour < prev.PricePerHour {
+			best[off.InstanceType] = off
+		}
+	}
+	for instanceType, off := range best {
+		c := optimizer.Candidate{
+			Driver:       driver,
+			Region:       region,
+			InstanceType: instanceType,
+			CPU:          off.CPU,
+			MemoryGiB:    off.MemoryGiB,
+			Arch:         off.Arch,
+			SpotPrice:    off.PricePerHour,
+			RegionWeight: weight,
+		}
+		c.ReclaimsPerDay = rates[c.Key()]
+		state.Candidates = append(state.Candidates, c)
+	}
+	return state
+}
+
+/**
+ * cheapestIn 找某个机型最便宜的可用区报价。
+ */
+func cheapestIn(offerings []cloud.Offering, instanceType string) cloud.Offering {
+	var best cloud.Offering
+	for _, off := range offerings {
+		if off.InstanceType == instanceType && (best.InstanceType == "" || off.PricePerHour < best.PricePerHour) {
+			best = off
+		}
+	}
+	return best
+}
+
+/**
  * reclaimRates 按 (driver, 地域, 机型) 统计近 7 天每台每天的回收次数。
  */
 func (b *Brain) reclaimRates() map[string]float64 {
@@ -196,6 +250,7 @@ func (b *Brain) planView(s Settings, plan optimizer.Plan, at time.Time) Plan {
 			InstanceType: item.InstanceType,
 			CurrentCount: current[k],
 			DesiredCount: item.Count,
+			Slots:        item.Slots,
 			CostPerHour:  item.CostPerHour,
 		})
 	}
@@ -338,10 +393,15 @@ func (b *Brain) workloadViews() []WorkloadStatus {
 				Replica:     replica,
 				Concurrency: capacity[[2]string{w.Name, replica}],
 			}
+			rs.Machines = []PlannedMachine{}
 			for _, item := range b.plan.Items {
 				if item.Workload == w.Name && item.Replica == replica {
 					rs.Region = item.Region
-					rs.InstanceType = item.InstanceType
+					rs.Machines = append(rs.Machines, PlannedMachine{
+						InstanceType: item.InstanceType,
+						Count:        item.Count,
+						Slots:        item.Slots,
+					})
 				}
 			}
 			for _, t := range b.instances {

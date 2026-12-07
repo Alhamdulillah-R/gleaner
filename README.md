@@ -188,8 +188,9 @@ brain in `ap-southeast-1`:
 | First worker: launch to taking work | 21 s |
 | **Settings saved to first worker taking work** | **3 min 32 s** |
 
-Regions with `"mode": "external"` work as before: you provide the network, the image and
-the gateway.
+Regions with `"mode": "external"` use the network in the driver config and a gateway you
+run yourself. If the driver can build images, the brain still builds and rolls their
+images the same way; otherwise you provide the image too.
 
 ### Design rules
 
@@ -214,14 +215,12 @@ the gateway.
 For every (region, machine type) pair Gleaner computes
 
 ```
-effective cost = (instance price + share of gateway bandwidth) / measured throughput
-                 × (1 + stability weight × reclaim rate)
-                 / region preference weight
+effective cost = instance price × (1 + stability weight × reclaim rate) / region preference weight
 ```
 
-and finds the minimum-cost combination for which total concurrency meets the target and
-measured p95 latency stays within the SLA. The search space is small, so exhaustive search
-is enough.
+and finds the minimum-cost combination for which the slots meet the target and measured
+p95 latency stays within the SLA. The search space is small, so exhaustive search is
+enough.
 
 Two weights are left to you:
 
@@ -230,6 +229,29 @@ Two weights are left to you:
 
 Throughput, p95 and reclaim rate are accumulated from heartbeats. A region or machine type
 that has never run the service gets a benchmark round before it receives real traffic.
+
+### Sizing
+
+A workload says what one slot (one concurrent request, one worker thread) needs:
+
+```json
+{ "name": "solver", "cpu_per_slot": 0.8, "memory_gib_per_slot": 0.6, "target_concurrency": 100 }
+```
+
+Every worker keeps one vCPU and `placement.reserved_memory_gib` for the system, so a
+16 vCPU, 16 GiB machine with 0.5 GiB reserved takes min(15 / 0.8, 15.5 / 0.6) = 18 slots.
+In each region the optimizer tries one instance type, or two types where the second tops
+up the first, with at least two machines so one reclaim never takes a whole replica down,
+and keeps the cheapest. On Alibaba Cloud spot prices measured on 2026-12-07:
+
+| Slots (0.8 vCPU, 0.6 GiB each) | cn-heyuan | cn-hangzhou |
+| --- | --- | --- |
+| 20 | 16c16G + 4c4G, ¥0.202/h | 8c8G + 12c24G, ¥0.290/h |
+| 100 | 5 × 16c16G + 12c12G, ¥0.949/h | 2 × 32c64G + 2 × 12c24G, ¥1.238/h |
+
+`POST /api/v1/placement/sizing` runs the same optimizer for any slot size and count in the
+regions you choose, enabled or not, so the console can answer "what would 100 slots cost
+in Heyuan" before anything is launched.
 
 ### Choosing machines
 
