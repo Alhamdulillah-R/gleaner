@@ -336,6 +336,7 @@ func (b *Brain) workloadSpec(body SettingsBody, w WorkloadSettings) workload.Spe
 		HealthPath:            w.HealthCheck.Path,
 		HealthIntervalSeconds: w.HealthCheck.IntervalSeconds,
 		DeployTimeoutSeconds:  w.DeployTimeoutSeconds,
+		LogCommand:            w.LogCommand,
 	}
 
 	// map 编码时按 key 排序, 同样的内容总是同一个哈希

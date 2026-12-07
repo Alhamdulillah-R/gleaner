@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Alhamdulillah-R/gleaner/wire"
 	_ "modernc.org/sqlite"
 )
 
@@ -86,6 +87,19 @@ CREATE TABLE IF NOT EXISTS built_images (
 	id   TEXT PRIMARY KEY,
 	body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deploys (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	workload    TEXT NOT NULL,
+	instance_id TEXT NOT NULL,
+	revision    TEXT NOT NULL,
+	started_at  INTEGER NOT NULL,
+	finished_at INTEGER NOT NULL,
+	exit_code   INTEGER NOT NULL,
+	timed_out   INTEGER NOT NULL,
+	output      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deploys_workload ON deploys (workload, id);
+CREATE INDEX IF NOT EXISTS deploys_finished_at ON deploys (finished_at);
 `)
 	if err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
@@ -687,6 +701,109 @@ func parseEventID(id string) (int64, error) {
 		return 0, fmt.Errorf("invalid event id %q", id)
 	}
 	return n, nil
+}
+
+/**
+ * insertDeploy 存一条部署记录, 返回它的 ID。
+ */
+func (s *store) insertDeploy(ctx context.Context, workload string, r wire.DeployRecord) (string, error) {
+	res, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO deploys (workload, instance_id, revision, started_at, finished_at, exit_code, timed_out, output) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		workload,
+		r.InstanceID,
+		r.Revision,
+		r.StartedAt.UnixMilli(),
+		r.FinishedAt.UnixMilli(),
+		r.ExitCode,
+		r.TimedOut,
+		r.Output,
+	)
+	if err != nil {
+		return "", fmt.Errorf("store: insert deploy of %s: %w", r.InstanceID, err)
+	}
+
+	id, err := res.LastInsertId()
+	if err != nil {
+		return "", fmt.Errorf("store: deploy id: %w", err)
+	}
+	return strconv.FormatInt(id, 10), nil
+}
+
+/**
+ * listDeploys 按时间倒序列出一个服务的部署记录, instanceID 为空时不按实例过滤。
+ */
+func (s *store) listDeploys(ctx context.Context, workload, instanceID string, limit int) ([]Deploy, error) {
+	query := `SELECT id, workload, instance_id, revision, started_at, finished_at, exit_code, timed_out, length(CAST(output AS BLOB)) FROM deploys WHERE workload = ?`
+	args := []any{workload}
+	if instanceID != "" {
+		query += ` AND instance_id = ?`
+		args = append(args, instanceID)
+	}
+	query += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query deploys: %w", err)
+	}
+	defer closeRows(rows)
+
+	deploys := []Deploy{}
+	for rows.Next() {
+		var d Deploy
+		var id, started, finished int64
+		err = rows.Scan(&id, &d.Workload, &d.InstanceID, &d.Revision, &started, &finished, &d.ExitCode, &d.TimedOut, &d.Size)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan deploy: %w", err)
+		}
+		d.ID = strconv.FormatInt(id, 10)
+		d.StartedAt = time.UnixMilli(started).UTC()
+		d.FinishedAt = time.UnixMilli(finished).UTC()
+		deploys = append(deploys, d)
+	}
+	return deploys, rows.Err()
+}
+
+/**
+ * deployOutput 取一次部署的输出全文。
+ */
+func (s *store) deployOutput(ctx context.Context, id string) (string, bool, error) {
+	var output string
+	err := s.db.QueryRowContext(ctx, `SELECT output FROM deploys WHERE id = ?`, id).Scan(&output)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: query deploy %s: %w", id, err)
+	}
+	return output, true, nil
+}
+
+/**
+ * latestDeploy 找一台实例部署某个版本的最近一条记录。
+ */
+func (s *store) latestDeploy(ctx context.Context, instanceID, revision string) (string, bool, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM deploys WHERE instance_id = ? AND revision = ? ORDER BY id DESC LIMIT 1`, instanceID, revision).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: query deploy of %s: %w", instanceID, err)
+	}
+	return strconv.FormatInt(id, 10), true, nil
+}
+
+/**
+ * purgeDeploys 删掉 before 之前结束的部署记录。
+ */
+func (s *store) purgeDeploys(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM deploys WHERE finished_at < ?`, before.UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("store: purge deploys: %w", err)
+	}
+	return res.RowsAffected()
 }
 
 func closeRows(rows *sql.Rows) {

@@ -21,10 +21,10 @@ import (
 )
 
 type deployResult struct {
-	spec   workload.Spec
-	port   int
-	output string
-	err    error
+	spec    workload.Spec
+	machine workload.Machine
+	run     workload.Result
+	err     error
 }
 
 /**
@@ -74,20 +74,28 @@ func Run(ctx context.Context, driver string) error {
 
 	deployed := make(chan deployResult, 1)
 	deploy := func(spec workload.Spec, port int) {
-		result := deployResult{spec: spec, port: port}
+		result := deployResult{spec: spec}
+		result.machine = workload.Machine{Port: port, Cores: cores, Slots: ud.Slots}
+		result.run = workload.Result{StartedAt: time.Now().UTC(), ExitCode: -1}
+
 		if spec.Port > 0 {
-			result.port = spec.Port
+			result.machine.Port = spec.Port
 		}
-		if result.port == 0 {
-			result.port, result.err = freePort()
+		if result.machine.Port == 0 {
+			result.machine.Port, result.err = freePort()
 		}
 		if result.err == nil {
 			result.err = fetchArtifacts(ctx, ud.Gateway, ud.Token, spec, workload.ArtifactDir(dir))
 		}
 		if result.err == nil {
-			log.Printf("[Info] agent %s: deploying %s revision %s on port %d", id, spec.Name, spec.Revision, result.port)
-			machine := workload.Machine{Port: result.port, Cores: cores, Slots: ud.Slots}
-			result.output, result.err = workload.Deploy(ctx, spec, dir, machine)
+			log.Printf("[Info] agent %s: deploying %s revision %s on port %d", id, spec.Name, spec.Revision, result.machine.Port)
+			result.run, result.err = workload.Deploy(ctx, spec, dir, result.machine)
+		}
+
+		// 脚本没跑起来时把原因当输出记下
+		if result.run.FinishedAt.IsZero() {
+			result.run.FinishedAt = time.Now().UTC()
+			result.run.Output = result.err.Error() + "\n"
 		}
 		deployed <- result
 	}
@@ -96,6 +104,10 @@ func Run(ctx context.Context, driver string) error {
 	deploying := true
 
 	client := &http.Client{Timeout: 5 * time.Second}
+
+	logs := &logRunner{buf: &logBuffer{}}
+	defer logs.stop()
+	go logs.buf.ship(ctx, client, ud.Gateway, id, ud.Token)
 	register := wire.RegisterRequest{
 		InstanceID:            id,
 		Token:                 ud.Token,
@@ -132,6 +144,7 @@ func Run(ctx context.Context, driver string) error {
 		}
 		if out.Deploy != nil && !deploying {
 			deploying = true
+			logs.stop()
 			go deploy(*out.Deploy, port)
 		}
 	}
@@ -146,15 +159,30 @@ func Run(ctx context.Context, driver string) error {
 
 		case result := <-deployed:
 			deploying = false
-			port = result.port
+			port = result.machine.Port
+
+			record := wire.DeployRecord{
+				InstanceID: id,
+				Revision:   result.spec.Revision,
+				StartedAt:  result.run.StartedAt,
+				FinishedAt: result.run.FinishedAt,
+				ExitCode:   result.run.ExitCode,
+				TimedOut:   result.run.TimedOut,
+				Output:     result.run.Output,
+			}
+			go sendDeploy(ctx, ud.Gateway, ud.Token, record)
 
 			if result.err != nil {
-				log.Printf("[Error] agent %s: %v\n%s", id, result.err, result.output)
-				register.DeployError = result.err.Error() + "\n" + result.output
+				// deploy_failure 里只放输出末尾, 全文在部署记录里
+				output := result.run.Output
+				output = output[max(len(output)-4096, 0):]
+				log.Printf("[Error] agent %s: %v\n%s", id, result.err, output)
+				register.DeployError = result.err.Error() + "\n" + output
 			} else {
 				log.Printf("[Info] agent %s: %s revision %s deployed on port %d", id, result.spec.Name, result.spec.Revision, port)
 				register.DeployError = ""
 				failureSent = false
+				logs.start(ctx, result.spec, dir, result.machine)
 			}
 			register.Revision = result.spec.Revision
 			register.Addr = net.JoinHostPort(ip, strconv.Itoa(port))
@@ -193,6 +221,28 @@ func Run(ctx context.Context, driver string) error {
 				log.Printf("[Warning] agent: report reclaim, attempt %d: %v", attempt+1, err)
 				time.Sleep(time.Second)
 			}
+		}
+	}
+}
+
+/**
+ * sendDeploy 把部署记录经 gateway 交给 brain, 失败重试几次。
+ */
+func sendDeploy(ctx context.Context, gateway, token string, record wire.DeployRecord) {
+	// 输出最多 256KiB, 跨地域转给 brain 要多给点时间
+	client := &http.Client{Timeout: 30 * time.Second}
+
+	for attempt := range 5 {
+		err := post(ctx, client, gateway, "/agent/v1/deploys", wire.AgentDeploy{Token: token, Record: record}, nil)
+		if err == nil {
+			return
+		}
+		log.Printf("[Warning] agent: send deploy record, attempt %d: %v", attempt+1, err)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
 		}
 	}
 }

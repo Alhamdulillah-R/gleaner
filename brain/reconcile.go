@@ -398,6 +398,11 @@ func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []te
 			return
 		}
 		img, _ := imageSettings(s, item.Driver, item.Region)
+		// 配方变了说明换了 gleaner, 旧镜像里的 agent 跟不上新的部署方式, 等新镜像做好再开
+		recipe, _, err := b.imageRecipe(item.Driver)
+		if err == nil && img.Version != "" && recipeOf(img.Version) != recipe {
+			return
+		}
 
 		launches = append(launches, launchAction{
 			item:         item,
@@ -809,6 +814,14 @@ func (b *Brain) failDeploy(t *tracked, revision, message string) {
 		InstanceID: t.ID,
 		At:         time.Now().UTC(),
 		Error:      message,
+	}
+	// 部署记录先到了就直接链上, 后到的由 handleInternalDeploy 补
+	id, found, err := b.store.latestDeploy(context.Background(), t.ID, revision)
+	if err != nil {
+		log.Printf("[Error] brain: %v", err)
+	}
+	if found {
+		failure.DeployID = id
 	}
 	b.deployFailures[t.Workload] = failure
 

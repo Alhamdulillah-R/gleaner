@@ -35,8 +35,12 @@ func (b *Brain) routes() http.Handler {
 	api.HandleFunc("GET /instances/{id}", b.handleGetInstance)
 	api.HandleFunc("POST /instances/{id}/drain", b.handleDrainInstance)
 	api.HandleFunc("POST /instances/{id}/terminate", b.handleTerminateInstance)
+	api.HandleFunc("GET /instances/{id}/logs", b.handleInstanceLogs)
+	api.HandleFunc("GET /instances/{id}/logs/stream", b.handleStreamLogs)
 	api.HandleFunc("GET /workloads", b.handleListWorkloads)
 	api.HandleFunc("POST /workloads/{name}/redeploy", b.handleRedeploy)
+	api.HandleFunc("GET /workloads/{name}/deploys", b.handleListDeploys)
+	api.HandleFunc("GET /deploys/{id}/output", b.handleDeployOutput)
 	api.HandleFunc("GET /artifacts", b.handleListArtifacts)
 	api.HandleFunc("PUT /artifacts/{name}", b.handlePutArtifact)
 	api.HandleFunc("DELETE /artifacts/{name}", b.handleDeleteArtifact)
@@ -75,6 +79,8 @@ func (b *Brain) routes() http.Handler {
 	root.HandleFunc("POST /internal/v1/gateways/enroll", b.handleEnroll)
 	root.HandleFunc("GET /internal/v1/binaries/{os}/{arch}", b.handleBinary)
 	root.HandleFunc("GET /internal/v1/artifacts/{sha256}", b.handleArtifactBlob)
+	root.HandleFunc("POST /internal/v1/deploys", b.handleInternalDeploy)
+	root.HandleFunc("POST /internal/v1/logs", b.handleInternalLogs)
 	return root
 }
 

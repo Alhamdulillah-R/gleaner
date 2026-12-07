@@ -115,6 +115,34 @@ So any of these rolls the workers:
 `GET /api/v1/workloads` shows `revision`, `instances` and `up_to_date_instances` for
 progress; each instance has the `revision` it runs.
 
+## Logs
+
+**Deploy runs.** Every run of the deploy script on every worker, successful or not, is
+recorded with its revision, start and end time, exit code and output, and kept for 7
+days, also after the worker is gone. `GET /api/v1/workloads/{name}/deploys` lists them,
+`GET /api/v1/deploys/{id}/output` returns what one run printed. Output over 256 KiB keeps
+the first 16 KiB and the last 240 KiB.
+
+**Service logs.** Set the workload's `log_command` to a command that prints the service's
+log and keeps running. The worker starts it after each successful deploy, with the same
+environment as the deploy script, and restarts it when it exits. Its first line can pick
+the interpreter like the deploy script.
+
+```bash
+docker logs -f --tail 0 "$SERVICE"         # a container started by the script
+journalctl -fu myservice -o cat            # a systemd unit
+tail -F /var/log/myservice.log             # a log file
+```
+
+Workers send what it prints to their gateway every 5 seconds, at most 64 KiB each time;
+a service that prints more loses the rest, marked by a `[gleaner] dropped N bytes of log
+output` line. The gateway forwards it to the brain, which keeps up to 100 MiB per worker
+and deletes it when the worker is released.
+
+- `GET /api/v1/instances/{id}/logs?tail=200` returns the last lines;
+- `GET /api/v1/instances/{id}/logs/stream?tail=200` follows them as Server-Sent Events,
+  about 5 seconds behind.
+
 ## When the script fails
 
 The rollout stops at the first failure:

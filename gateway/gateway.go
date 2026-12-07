@@ -148,6 +148,9 @@ type Gateway struct {
 	certSHA256 string
 	// 正在从 brain 拉的上传文件, 按 sha256
 	fetching map[string]*sync.Mutex
+	// 还没转给 brain 的运行日志, 按实例
+	logs     map[string]*pendingLog
+	flushing bool
 }
 
 func New(cfg *Config) *Gateway {
@@ -167,6 +170,7 @@ func New(cfg *Config) *Gateway {
 		brainClient:    brainClient,
 		artifactClient: artifactClient,
 		fetching:       map[string]*sync.Mutex{},
+		logs:           map[string]*pendingLog{},
 		upstream:       newUpstream(),
 		workers:        map[string]*worker{},
 		nonces:         map[string]string{},
@@ -203,6 +207,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /agent/v1/register", g.handleRegister)
 	mux.HandleFunc("POST /agent/v1/reclaim", g.handleReclaim)
 	mux.HandleFunc("GET /agent/v1/artifacts/{sha256}", g.handleArtifact)
+	mux.HandleFunc("POST /agent/v1/deploys", g.handleDeploy)
+	mux.HandleFunc("POST /agent/v1/logs", g.handleLogs)
 
 	server := &http.Server{
 		Addr:              g.cfg.PrivateListen,
@@ -242,6 +248,7 @@ loop:
 			g.checkHealth(ctx)
 		case <-heartbeatTicker.C:
 			g.heartbeat(ctx)
+			g.flushLogs(ctx)
 		}
 	}
 

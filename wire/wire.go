@@ -69,6 +69,55 @@ type RegisterResponse struct {
 }
 
 /**
+ * DeployRecord 是一次部署脚本的结果, agent 经 gateway 交给 brain 存下来。
+ */
+type DeployRecord struct {
+	InstanceID string    `json:"instance_id"`
+	Revision   string    `json:"revision"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	// 没跑起来或超时为 -1
+	ExitCode int  `json:"exit_code"`
+	TimedOut bool `json:"timed_out"`
+	// 太长时只留开头 16KiB 和末尾 240KiB
+	Output string `json:"output"`
+}
+
+/**
+ * AgentDeploy 是 agent 报给 gateway 的部署记录。
+ */
+type AgentDeploy struct {
+	Token  string       `json:"token"`
+	Record DeployRecord `json:"record"`
+}
+
+/**
+ * AgentLogs 是 agent 每隔几秒发给 gateway 的一段运行日志, 只有完整的行。
+ */
+type AgentLogs struct {
+	InstanceID string `json:"instance_id"`
+	Token      string `json:"token"`
+	Data       string `json:"data"`
+}
+
+/**
+ * LogChunk 是一台实例的一段运行日志。
+ */
+type LogChunk struct {
+	InstanceID string    `json:"instance_id"`
+	At         time.Time `json:"at"`
+	Data       string    `json:"data"`
+}
+
+/**
+ * LogBatch 是 gateway 定时转给 brain 的运行日志。
+ */
+type LogBatch struct {
+	GatewayID string     `json:"gateway_id"`
+	Chunks    []LogChunk `json:"chunks"`
+}
+
+/**
  * MachineLoad 是 agent 采的整机 CPU 和内存占用。
  */
 type MachineLoad struct {

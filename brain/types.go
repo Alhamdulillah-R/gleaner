@@ -151,6 +151,25 @@ type DeployFailure struct {
 	At         time.Time `json:"at"`
 	// 错误和脚本输出的末尾
 	Error string `json:"error"`
+	// 这次部署的记录, 全文用 GET /deploys/{id}/output 取, 记录还没送到时为空
+	DeployID string `json:"deploy_id,omitempty"`
+}
+
+/**
+ * Deploy 是一台 worker 跑一次部署脚本的记录, 不含输出全文。
+ */
+type Deploy struct {
+	ID         string    `json:"id"`
+	Workload   string    `json:"workload"`
+	InstanceID string    `json:"instance_id"`
+	Revision   string    `json:"revision"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	// 没跑起来或超时为 -1
+	ExitCode int  `json:"exit_code"`
+	TimedOut bool `json:"timed_out"`
+	// 存下来的输出字节数
+	Size int `json:"size"`
 }
 
 type ReplicaStatus struct {
@@ -349,6 +368,8 @@ type WorkloadSettings struct {
 	// 用到的上传文件名, 跑脚本之前下到 $GLEANER_ARTIFACTS 下
 	Artifacts            []string `json:"artifacts"`
 	DeployTimeoutSeconds int      `json:"deploy_timeout_seconds"`
+	// 部署成功后一直跑着收运行日志的命令, 例如 docker logs -f, 和部署脚本一样按 #! 选解释器, 空的不收
+	LogCommand string `json:"log_command"`
 	// 每点一次重新部署加一, 脚本和环境变量都没变时也会重新跑一遍部署脚本
 	Generation int `json:"generation"`
 	// 服务监听的端口, 0 表示由 agent 挑一个空闲端口

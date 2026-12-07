@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -55,6 +56,10 @@ type Brain struct {
 	// 上传的文件, 按文件名, 内容按 sha256 存在 artifactDir 下
 	artifacts   map[string]Artifact
 	artifactDir string
+	// 实例的运行日志, 按实例, 文件在 logDir 下, 锁在 mu 之后拿
+	logMu  sync.Mutex
+	logs   map[string]*instanceLog
+	logDir string
 	// 机型目录和 spot 价, 按 driver
 	markets map[string]*market
 	// gateway 报价, 按询价参数
@@ -205,6 +210,20 @@ func New(ctx context.Context, cfg *Config) (*Brain, error) {
 		b.instances[inst.ID] = &tracked{Instance: inst}
 	}
 
+	b.logs = map[string]*instanceLog{}
+	b.logDir = cfg.LogDir
+	if b.logDir == "" {
+		b.logDir = filepath.Join(filepath.Dir(cfg.Database), "logs")
+	}
+	err = os.MkdirAll(b.logDir, 0o700)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("brain: create log dir: %w", err), b.closeProviders(), st.close())
+	}
+	err = b.removeOrphanLogs()
+	if err != nil {
+		return nil, errors.Join(err, b.closeProviders(), st.close())
+	}
+
 	log.Printf("[Info] brain: settings v%d, %d live instances, %d managed gateways, drivers %v (managed regions: %v)", settings.Version, len(alive), len(b.managed), b.driverNames(), b.managedDrivers())
 	return b, nil
 }
@@ -257,6 +276,7 @@ loop:
 			b.reconcile(ctx)
 		case <-sampleTicker.C:
 			b.sample(ctx)
+			b.purgeOld(ctx)
 		}
 	}
 
@@ -399,6 +419,7 @@ func (b *Brain) markTerminated(t *tracked, reason string) {
 	t.TerminationReason = reason
 	b.saveInstance(t)
 	delete(b.instances, t.ID)
+	b.removeLogs(t.ID)
 
 	b.emit(Event{
 		Type:       "instance.terminated",

@@ -31,6 +31,8 @@ type Spec struct {
 	HealthPath            string `json:"health_path"`
 	HealthIntervalSeconds int    `json:"health_interval_seconds"`
 	DeployTimeoutSeconds  int    `json:"deploy_timeout_seconds"`
+	// 部署成功后一直跑着收运行日志的命令, 和部署脚本一样按 #! 选解释器, 空的不收
+	LogCommand string `json:"log_command,omitempty"`
 }
 
 /**
@@ -52,23 +54,85 @@ type Machine struct {
 }
 
 /**
- * Deploy 在本机跑服务的部署脚本, 返回脚本输出的末尾, 退出码 0 才算成功。
+ * Result 是一次部署脚本的结果。
  */
-func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, error) {
+type Result struct {
+	StartedAt  time.Time
+	FinishedAt time.Time
+	// 没跑起来或超时为 -1
+	ExitCode int
+	TimedOut bool
+	// 太长时只留开头和末尾
+	Output string
+}
+
+/**
+ * Deploy 在本机跑服务的部署脚本, 退出码 0 才算成功。
+ */
+func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (Result, error) {
+	result := Result{StartedAt: time.Now().UTC(), ExitCode: -1}
+
 	err := os.MkdirAll(dir, 0o755)
 	if err != nil {
-		return "", fmt.Errorf("workload: create %s: %w", dir, err)
+		return result, fmt.Errorf("workload: create %s: %w", dir, err)
 	}
 
-	script := filepath.Join(dir, "deploy")
-	err = os.WriteFile(script, []byte(spec.Script), 0o700)
+	// 输出写文件不走管道, 脚本放到后台的子进程继承了输出也不会卡住 Wait
+	logPath := filepath.Join(dir, "deploy.log")
+	logFile, err := os.Create(logPath)
 	if err != nil {
-		return "", fmt.Errorf("workload: write %s: %w", script, err)
+		return result, fmt.Errorf("workload: create %s: %w", logPath, err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(spec.DeployTimeoutSeconds)*time.Second)
+	defer cancel()
+
+	cmd, err := Command(ctx, spec.Script, filepath.Join(dir, "deploy"), Env(spec, dir, m))
+	if err != nil {
+		return result, errors.Join(err, logFile.Close())
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+
+	runErr := cmd.Run()
+	result.FinishedAt = time.Now().UTC()
+	if cmd.ProcessState != nil {
+		result.ExitCode = cmd.ProcessState.ExitCode()
+	}
+
+	closeErr := logFile.Close()
+	if closeErr != nil {
+		return result, fmt.Errorf("workload: close %s: %w", logPath, closeErr)
+	}
+
+	result.Output, err = clip(logPath)
+	if err != nil {
+		return result, err
+	}
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		result.TimedOut = true
+		result.ExitCode = -1
+		return result, fmt.Errorf("workload: deploy script of %s did not finish within %d seconds", spec.Name, spec.DeployTimeoutSeconds)
+	}
+	if runErr != nil {
+		return result, fmt.Errorf("workload: deploy script of %s failed: %w", spec.Name, runErr)
+	}
+	return result, nil
+}
+
+/**
+ * Command 把脚本写到 path, 按第一行 #! 选解释器, 没有就用 bash。
+ */
+func Command(ctx context.Context, script, path string, env []string) (*exec.Cmd, error) {
+	err := os.WriteFile(path, []byte(script), 0o700)
+	if err != nil {
+		return nil, fmt.Errorf("workload: write %s: %w", path, err)
 	}
 
 	// 自己解析 #! 而不是交给内核, Windows 上的 local driver 也能用, 解释器不是绝对路径时按 PATH 找
-	args := []string{"bash", script}
-	first, _, _ := strings.Cut(spec.Script, "\n")
+	args := []string{"bash", path}
+	first, _, _ := strings.Cut(script, "\n")
 	shebang, ok := strings.CutPrefix(strings.TrimSpace(first), "#!")
 	if ok {
 		interpreter, arg, _ := strings.Cut(strings.TrimSpace(shebang), " ")
@@ -77,28 +141,24 @@ func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, erro
 		if arg != "" {
 			args = append(args, arg)
 		}
-		args = append(args, script)
+		args = append(args, path)
 	}
-
-	// 输出写文件不走管道, 脚本放到后台的子进程继承了输出也不会卡住 Wait
-	logPath := filepath.Join(dir, "deploy.log")
-	logFile, err := os.Create(logPath)
-	if err != nil {
-		return "", fmt.Errorf("workload: create %s: %w", logPath, err)
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(spec.DeployTimeoutSeconds)*time.Second)
-	defer cancel()
 
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.Env = os.Environ()
+	cmd.Env = env
+	return cmd, nil
+}
+
+/**
+ * Env 是部署脚本和日志命令的环境变量。
+ */
+func Env(spec Spec, dir string, m Machine) []string {
+	env := os.Environ()
 	for k, v := range spec.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
+		env = append(env, k+"="+v)
 	}
-	cmd.Env = append(
-		cmd.Env,
+	return append(
+		env,
 		"PORT="+strconv.Itoa(m.Port),
 		"GLEANER_CORES="+strconv.Itoa(m.Cores),
 		"GLEANER_SLOTS="+strconv.Itoa(m.Slots),
@@ -107,26 +167,6 @@ func Deploy(ctx context.Context, spec Spec, dir string, m Machine) (string, erro
 		"GLEANER_DIR="+dir,
 		"GLEANER_ARTIFACTS="+ArtifactDir(dir),
 	)
-
-	runErr := cmd.Run()
-
-	closeErr := logFile.Close()
-	if closeErr != nil {
-		return "", fmt.Errorf("workload: close %s: %w", logPath, closeErr)
-	}
-
-	output, err := tail(logPath, 4096)
-	if err != nil {
-		return "", err
-	}
-
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return output, fmt.Errorf("workload: deploy script of %s did not finish within %d seconds", spec.Name, spec.DeployTimeoutSeconds)
-	}
-	if runErr != nil {
-		return output, fmt.Errorf("workload: deploy script of %s failed: %w", spec.Name, runErr)
-	}
-	return output, nil
 }
 
 /**
@@ -136,7 +176,12 @@ func ArtifactDir(dir string) string {
 	return filepath.Join(dir, "artifacts")
 }
 
-func tail(path string, limit int64) (string, error) {
+/**
+ * clip 读部署输出, 超过 256KiB 时只留开头 16KiB 和末尾 240KiB。
+ */
+func clip(path string) (string, error) {
+	const head, rest = 16 << 10, 240 << 10
+
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("workload: open %s: %w", path, err)
@@ -152,16 +197,26 @@ func tail(path string, limit int64) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("workload: stat %s: %w", path, err)
 	}
-
-	offset := max(info.Size()-limit, 0)
-	_, err = f.Seek(offset, io.SeekStart)
-	if err != nil {
-		return "", fmt.Errorf("workload: seek %s: %w", path, err)
+	if info.Size() <= head+rest {
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return "", fmt.Errorf("workload: read %s: %w", path, err)
+		}
+		return string(raw), nil
 	}
 
-	raw, err := io.ReadAll(f)
+	first := make([]byte, head)
+	_, err = io.ReadFull(f, first)
 	if err != nil {
 		return "", fmt.Errorf("workload: read %s: %w", path, err)
 	}
-	return string(raw), nil
+
+	last := make([]byte, rest)
+	_, err = f.ReadAt(last, info.Size()-rest)
+	if err != nil {
+		return "", fmt.Errorf("workload: read %s: %w", path, err)
+	}
+
+	omitted := info.Size() - head - rest
+	return fmt.Sprintf("%s\n[gleaner] ... %d bytes omitted ...\n%s", first, omitted, last), nil
 }

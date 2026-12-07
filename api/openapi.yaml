@@ -180,6 +180,63 @@ paths:
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
+  /instances/{id}/logs:
+    get:
+      tags: [instances]
+      summary: Last lines of an instance's service log
+      description: |
+        What the workload's `log_command` printed on this instance. Agents send it every
+        5 seconds, at most 64 KiB per instance each time; when a service prints more, the
+        rest is dropped and a `[gleaner] dropped N bytes of log output` line marks the gap.
+        The brain keeps at most 100 MiB per instance, in two 50 MiB files, so at least the
+        last 50 MiB is always there. Logs are deleted when the instance is released, and
+        this returns 404 from then on.
+      operationId: getInstanceLogs
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: tail
+          in: query
+          description: Number of lines, from the end.
+          schema: { type: integer, minimum: 0, maximum: 5000, default: 200 }
+      responses:
+        "200":
+          description: The lines, each ending with a newline.
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /instances/{id}/logs/stream:
+    get:
+      tags: [instances]
+      summary: Follow an instance's service log as Server-Sent Events
+      description: |
+        The first message holds the last `tail` lines, then each message holds the lines that
+        arrived since, about every 5 seconds while the service prints. `data` is
+        `{"at": "<time>", "lines": ["..."]}`. When the instance is released, or the client
+        reads too slowly to keep up, the server sends an `end` event and closes; reconnect
+        and use `tail` to catch up. The server sends a `ping` comment every 15 seconds.
+        Like `/events/stream`, it accepts the admin token as the `token` query parameter.
+      operationId: streamInstanceLogs
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: tail
+          in: query
+          description: Number of lines in the first message.
+          schema: { type: integer, minimum: 0, maximum: 5000, default: 200 }
+        - name: token
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Log stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
   /workloads:
     get:
       tags: [workloads]
@@ -221,6 +278,59 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Settings" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /workloads/{name}/deploys:
+    get:
+      tags: [workloads]
+      summary: Runs of the deploy script, newest first
+      description: |
+        One record for every time a worker ran the workload's deploy script, successful or
+        not, kept for 7 days, also after the instance is released.
+      operationId: listDeploys
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: instance_id
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Deploy" }
+        "4XX": { $ref: "#/components/responses/Error" }
+        "5XX": { $ref: "#/components/responses/Error" }
+
+  /deploys/{id}/output:
+    get:
+      tags: [workloads]
+      summary: What one run of the deploy script printed
+      description: |
+        Standard output and error together. Output over 256 KiB keeps the first 16 KiB and
+        the last 240 KiB, with a `[gleaner] ... N bytes omitted ...` line between them.
+      operationId: getDeployOutput
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: OK
+          content:
+            text/plain:
+              schema: { type: string }
         "4XX": { $ref: "#/components/responses/Error" }
         "5XX": { $ref: "#/components/responses/Error" }
 
@@ -1248,6 +1358,27 @@ components:
         error:
           type: string
           description: The error and the last 4 KiB of what the script printed.
+        deploy_id:
+          type: string
+          description: The failed run in `/workloads/{name}/deploys`, for its full output. Missing until the worker's record reaches the brain, usually a few seconds.
+
+    Deploy:
+      type: object
+      required: [id, workload, instance_id, revision, started_at, finished_at, exit_code, timed_out, size]
+      properties:
+        id: { type: string }
+        workload: { type: string }
+        instance_id: { type: string }
+        revision: { type: string }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        exit_code:
+          type: integer
+          description: 0 is success. -1 when the script timed out or never started, for example because an artifact failed to download.
+        timed_out: { type: boolean }
+        size:
+          type: integer
+          description: Bytes of output kept, see `/deploys/{id}/output`.
 
     Artifact:
       type: object
@@ -1264,6 +1395,7 @@ components:
         - instance.launched
         - instance.registered
         - instance.ready
+        - instance.deployed
         - instance.redeploying
         - instance.redeployed
         - deploy.failed
@@ -1615,7 +1747,7 @@ components:
 
     WorkloadSettings:
       type: object
-      required: [name, script, script_name, env, artifacts, deploy_timeout_seconds, generation, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      required: [name, script, script_name, env, artifacts, deploy_timeout_seconds, log_command, generation, port, health_check, cpu_per_slot, memory_gib_per_slot, target_concurrency, sla_p95_ms, replica_b_peak_share]
       properties:
         name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
         script:
@@ -1648,6 +1780,15 @@ components:
           minimum: 10
           maximum: 3600
           description: Limit for downloading the artifacts, and separately for running the script. The console defaults to 600.
+        log_command:
+          type: string
+          description: |
+            Command that prints the service's log, run after every successful deploy and
+            restarted 5 seconds after it exits, with the same environment as the deploy script.
+            The first line can pick the interpreter the same way; without one it runs with bash.
+            Empty means no service log. For example `docker logs -f --tail 0 "$SERVICE"`,
+            `journalctl -fu myservice -o cat` or `tail -F /var/log/myservice.log`. What it
+            prints is in `/instances/{id}/logs`. Changing it redeploys the workers.
         generation:
           type: integer
           minimum: 0
