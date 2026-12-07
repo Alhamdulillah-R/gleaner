@@ -380,6 +380,18 @@ type Offering struct {
 	Currency     string  `json:"currency"`
 	// 近期 spot 中断率 0~1, 云厂商不提供时为 null
 	InterruptionRate *float64 `json:"interruption_rate"`
+	MachineClass
+}
+
+/**
+ * MachineClass 是机型的规格族和级别, 比价时用来把经济型和企业级分开。
+ */
+type MachineClass struct {
+	Family string `json:"family"`
+	// entry / enterprise / credit_entry, 云厂商不提供时为 null
+	FamilyLevel *string `json:"family_level"`
+	// 突发型的基准 CPU 百分比, 其他为 null
+	BaselineCPUPercent *int `json:"baseline_cpu_percent"`
 }
 
 /**
@@ -415,6 +427,7 @@ type OfferingPrice struct {
 	PricePerGiBHour  float64  `json:"price_per_gib_hour"`
 	Currency         string   `json:"currency"`
 	InterruptionRate *float64 `json:"interruption_rate"`
+	MachineClass
 }
 
 /**

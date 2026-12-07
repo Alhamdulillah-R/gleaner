@@ -936,6 +936,7 @@ func (b *Brain) handleListOfferings(w http.ResponseWriter, r *http.Request) {
 			PricePerHour:     off.PricePerHour,
 			Currency:         off.Currency,
 			InterruptionRate: off.InterruptionRate,
+			MachineClass:     machineClass(off),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -991,6 +992,15 @@ func (b *Brain) handlePriceComparison(w http.ResponseWriter, r *http.Request) {
 	filter := priceFilter{arch: q.Get("arch")}
 	if v := q.Get("instance_types"); v != "" {
 		filter.instanceTypes = strings.Split(v, ",")
+	}
+	if v := q.Get("family_levels"); v != "" {
+		filter.familyLevels = strings.Split(v, ",")
+		for _, level := range filter.familyLevels {
+			if !slices.Contains([]string{"entry", "enterprise", "credit_entry"}, level) {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "family_levels must be a comma-separated list of entry, enterprise and credit_entry")
+				return
+			}
+		}
 	}
 	if v := q.Get("min_cpu"); v != "" {
 		n, err := strconv.Atoi(v)

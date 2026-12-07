@@ -25,6 +25,12 @@ type Offering struct {
 	Currency     string
 	// 云厂商给的近期 spot 中断率 (0~1), 不提供时为 nil
 	InterruptionRate *float64
+	// 规格族, 比如 ecs.u1
+	Family string
+	// 机型级别: entry 入门级 (共享物理核等), enterprise 企业级, credit_entry 突发型; 云厂商不提供时为空
+	FamilyLevel string
+	// 突发型实例的基准 CPU 百分比, 其他机型为 nil
+	BaselineCPUPercent *int
 }
 
 /**

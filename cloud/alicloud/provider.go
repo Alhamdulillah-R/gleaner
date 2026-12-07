@@ -70,6 +70,10 @@ type instanceSpec struct {
 	cpu       int
 	memoryGiB float64
 	arch      string
+	family    string
+	// 见 cloud.Offering.FamilyLevel
+	level              string
+	baselineCPUPercent *int
 }
 
 // 一个地域里开机用的网络
@@ -334,6 +338,10 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 				Arch:         spec.arch,
 				PricePerHour: price,
 				Currency:     currency,
+
+				Family:             spec.family,
+				FamilyLevel:        spec.level,
+				BaselineCPUPercent: spec.baselineCPUPercent,
 			}
 			rate, ok := rates[pr.zone+"/"+pr.instanceType]
 			if ok {
@@ -385,12 +393,25 @@ func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client, types 
 				return nil, fmt.Errorf("alicloud: %s: %w", dara.StringValue(it.InstanceTypeId), err)
 			}
 
-			p.mu.Lock()
-			p.specs[dara.StringValue(it.InstanceTypeId)] = instanceSpec{
+			spec := instanceSpec{
 				cpu:       int(dara.Int32Value(it.CpuCoreCount)),
 				memoryGiB: toFloat64(dara.Float32Value(it.MemorySize)),
 				arch:      arch,
+				family:    dara.StringValue(it.InstanceTypeFamily),
 			}
+			switch dara.StringValue(it.InstanceFamilyLevel) {
+			case "EntryLevel":
+				spec.level = "entry"
+			case "EnterpriseLevel":
+				spec.level = "enterprise"
+			case "CreditEntryLevel":
+				spec.level = "credit_entry"
+				baseline := int(dara.Int32Value(it.BaselineCredit))
+				spec.baselineCPUPercent = &baseline
+			}
+
+			p.mu.Lock()
+			p.specs[dara.StringValue(it.InstanceTypeId)] = spec
 			p.mu.Unlock()
 		}
 	}

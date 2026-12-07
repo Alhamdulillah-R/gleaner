@@ -680,6 +680,10 @@ paths:
           schema: { type: string }
         - { name: min_cpu, in: query, schema: { type: integer, minimum: 0 } }
         - { name: arch, in: query, schema: { type: string, enum: [amd64, arm64] } }
+        - name: family_levels
+          in: query
+          description: Comma-separated levels to keep, of `entry`, `enterprise` and `credit_entry`. Types whose level is unknown are dropped when this is given.
+          schema: { type: string }
         - name: gateway_instance_type
           in: query
           description: Quote a managed gateway of this type in every region that has prices.
@@ -1464,25 +1468,46 @@ components:
           type: boolean
           description: The driver creates networks and images, so its regions can use a managed gateway.
 
-    Offering:
+    MachineClass:
       type: object
-      required: [region, zone, instance_type, cpu, memory_gib, arch, price_per_hour, currency, interruption_rate]
+      description: Family and level of an instance type, to keep shared-core economy types apart from dedicated ones.
+      required: [family, family_level, baseline_cpu_percent]
       properties:
-        region: { type: string }
-        zone: { type: string }
-        instance_type: { type: string }
-        cpu: { type: integer }
-        memory_gib: { type: number }
-        arch: { type: string, enum: [amd64, arm64] }
-        price_per_hour:
-          type: number
-          description: Spot price per instance-hour.
-        currency: { type: string }
-        interruption_rate:
-          type: [number, "null"]
-          minimum: 0
-          maximum: 1
-          description: Recent spot interruption rate reported by the cloud, 0.03 meaning 3%. Null when the cloud gives none for this zone and type.
+        family:
+          type: string
+          description: Instance family, such as `ecs.u1`.
+        family_level:
+          type: [string, "null"]
+          enum: [entry, enterprise, credit_entry, null]
+          description: |
+            `entry`: entry level, such as shared-core economy types. `enterprise`: dedicated
+            performance. `credit_entry`: burstable, CPU above the baseline costs credits.
+            Null when the cloud gives no level.
+        baseline_cpu_percent:
+          type: [integer, "null"]
+          description: Baseline CPU of a burstable type in percent; null for other levels.
+
+    Offering:
+      allOf:
+        - $ref: "#/components/schemas/MachineClass"
+        - type: object
+          required: [region, zone, instance_type, cpu, memory_gib, arch, price_per_hour, currency, interruption_rate]
+          properties:
+            region: { type: string }
+            zone: { type: string }
+            instance_type: { type: string }
+            cpu: { type: integer }
+            memory_gib: { type: number }
+            arch: { type: string, enum: [amd64, arm64] }
+            price_per_hour:
+              type: number
+              description: Spot price per instance-hour.
+            currency: { type: string }
+            interruption_rate:
+              type: [number, "null"]
+              minimum: 0
+              maximum: 1
+              description: Recent spot interruption rate reported by the cloud, 0.03 meaning 3%. Null when the cloud gives none for this zone and type.
 
     GatewayQuote:
       type: object
@@ -1514,23 +1539,25 @@ components:
               description: When the cloud was asked; quotes are cached for an hour.
 
     OfferingPrice:
-      type: object
       description: The cheapest zone of one instance type in a region.
-      required: [instance_type, zone, cpu, memory_gib, arch, price_per_hour, price_per_vcpu_hour, price_per_gib_hour, currency, interruption_rate]
-      properties:
-        instance_type: { type: string }
-        zone: { type: string }
-        cpu: { type: integer }
-        memory_gib: { type: number }
-        arch: { type: string, enum: [amd64, arm64] }
-        price_per_hour: { type: number }
-        price_per_vcpu_hour: { type: number }
-        price_per_gib_hour: { type: number }
-        currency: { type: string }
-        interruption_rate:
-          type: [number, "null"]
-          minimum: 0
-          maximum: 1
+      allOf:
+        - $ref: "#/components/schemas/MachineClass"
+        - type: object
+          required: [instance_type, zone, cpu, memory_gib, arch, price_per_hour, price_per_vcpu_hour, price_per_gib_hour, currency, interruption_rate]
+          properties:
+            instance_type: { type: string }
+            zone: { type: string }
+            cpu: { type: integer }
+            memory_gib: { type: number }
+            arch: { type: string, enum: [amd64, arm64] }
+            price_per_hour: { type: number }
+            price_per_vcpu_hour: { type: number }
+            price_per_gib_hour: { type: number }
+            currency: { type: string }
+            interruption_rate:
+              type: [number, "null"]
+              minimum: 0
+              maximum: 1
 
     RegionPrice:
       type: object

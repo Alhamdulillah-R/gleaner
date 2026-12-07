@@ -138,6 +138,15 @@ func (b *Brain) refreshPrices(driver string) {
 	snap.refreshing = false
 }
 
+func machineClass(off cloud.Offering) MachineClass {
+	mc := MachineClass{Family: off.Family, BaselineCPUPercent: off.BaselineCPUPercent}
+	if off.FamilyLevel != "" {
+		level := off.FamilyLevel
+		mc.FamilyLevel = &level
+	}
+	return mc
+}
+
 /**
  * priceFilter 是比价页的筛选条件。
  */
@@ -145,10 +154,15 @@ type priceFilter struct {
 	instanceTypes []string
 	minCPU        int
 	arch          string
+	// 只保留这些级别, 级别未知的机型在有这个条件时一律去掉
+	familyLevels []string
 }
 
 func (f priceFilter) match(off cloud.Offering) bool {
 	if len(f.instanceTypes) > 0 && !slices.Contains(f.instanceTypes, off.InstanceType) {
+		return false
+	}
+	if len(f.familyLevels) > 0 && !slices.Contains(f.familyLevels, off.FamilyLevel) {
 		return false
 	}
 	if off.CPU < f.minCPU {
@@ -193,6 +207,7 @@ func (b *Brain) comparePrices(snap *priceSnapshot, filter priceFilter, enabled m
 				PricePerGiBHour:  off.PricePerHour / off.MemoryGiB,
 				Currency:         off.Currency,
 				InterruptionRate: off.InterruptionRate,
+				MachineClass:     machineClass(off),
 			})
 		}
 		slices.SortFunc(rp.Offerings, func(x, y OfferingPrice) int {
