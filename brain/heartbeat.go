@@ -1,0 +1,264 @@
+package brain
+
+import (
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/wire"
+)
+
+/**
+ * heartbeat 应用 gateway 报上来的 worker 状态, 返回给它的动作和要释放的实例。
+ */
+func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []terminateAction) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now().UTC()
+
+	gw, ok := b.gateways[hb.ID]
+	if !ok {
+		gw = &gatewayState{Gateway: Gateway{ID: hb.ID}}
+		b.gateways[hb.ID] = gw
+	}
+	gw.Driver = hb.Driver
+	gw.Region = hb.Region
+	gw.PublicAddr = hb.PublicAddr
+	gw.PrivateAddr = hb.PrivateAddr
+	gw.Version = hb.Version
+	gw.lastHeartbeat = now
+	gw.LastHeartbeatAt = &now
+
+	if gw.Status != "online" {
+		gw.Status = "online"
+		b.clearAlert("gateway:" + hb.ID)
+		b.emit(Event{
+			Type:      "gateway.online",
+			Region:    hb.Region,
+			GatewayID: hb.ID,
+			Message:   fmt.Sprintf("Gateway %s in %s is online at %s.", hb.ID, hb.Region, hb.PublicAddr),
+		})
+	}
+
+	var terminates []terminateAction
+	var counts GatewayWorkers
+	capacity := 0
+	inFlight := 0
+	gw.workers = map[string]wire.WorkerReport{}
+
+	for _, w := range hb.Workers {
+		gw.workers[w.InstanceID] = w
+		inFlight += w.InFlight
+
+		switch w.State {
+		case wire.WorkerReady:
+			counts.Ready++
+			capacity += w.Capacity
+		case wire.WorkerDraining, wire.WorkerDrained:
+			counts.Draining++
+		case wire.WorkerRegistering:
+			counts.Registering++
+		}
+
+		t, ok := b.instances[w.InstanceID]
+		if !ok {
+			continue
+		}
+		b.applyWorker(gw, t, w, now, &terminates)
+	}
+
+	gw.Capacity = capacity
+	gw.InFlight = inFlight
+	gw.Workers = counts
+
+	resp := wire.HeartbeatResponse{Drain: []string{}}
+	for _, t := range b.instances {
+		if !t.drainRequested || t.GatewayID != hb.ID {
+			continue
+		}
+		state := gw.workers[t.ID].State
+		if state != wire.WorkerDraining && state != wire.WorkerDrained {
+			resp.Drain = append(resp.Drain, t.ID)
+		}
+	}
+	return resp, terminates
+}
+
+/**
+ * applyWorker 按一台 worker 的报告推进实例状态, 调用方要持有 mu。
+ */
+func (b *Brain) applyWorker(gw *gatewayState, t *tracked, w wire.WorkerReport, now time.Time, terminates *[]terminateAction) {
+	changed := false
+
+	if t.GatewayID == "" {
+		t.GatewayID = gw.ID
+		changed = true
+		b.emit(Event{
+			Type:       "instance.registered",
+			Region:     t.Region,
+			Workload:   t.Workload,
+			InstanceID: t.ID,
+			GatewayID:  gw.ID,
+			Message:    fmt.Sprintf("Instance %s registered at gateway %s.", t.ID, gw.ID),
+		})
+	}
+
+	host, _, err := net.SplitHostPort(w.Addr)
+	if err == nil && host != t.PrivateIP {
+		t.PrivateIP = host
+		changed = true
+	}
+
+	if w.ReclaimNoticeAt != nil && t.ReclaimNoticeAt == nil {
+		noticeAt := w.ReclaimNoticeAt.UTC()
+		t.ReclaimNoticeAt = &noticeAt
+		t.drainReason = "reclaimed"
+		changed = true
+
+		data := map[string]any{"notice_at": noticeAt}
+		if w.ReclaimAt != nil {
+			data["reclaim_at"] = w.ReclaimAt.UTC()
+		}
+		b.emit(Event{
+			Type:       "instance.reclaim_notice",
+			Severity:   "warning",
+			Region:     t.Region,
+			Workload:   t.Workload,
+			InstanceID: t.ID,
+			GatewayID:  gw.ID,
+			Message:    fmt.Sprintf("Instance %s will be reclaimed by the cloud.", t.ID),
+			Data:       mustJSON(data),
+		})
+
+		b.recoveries = append(b.recoveries, &pendingRecovery{
+			Recovery: Recovery{
+				ReclaimedInstanceID: t.ID,
+				NoticeAt:            noticeAt,
+			},
+			workload: t.Workload,
+			replica:  t.Replica,
+			region:   t.Region,
+		})
+	}
+
+	switch w.State {
+	case wire.WorkerRegistering:
+		if t.State == StateLaunching {
+			t.State = StateRegistering
+			changed = true
+		}
+
+	case wire.WorkerReady:
+		if t.State == StateLaunching || t.State == StateRegistering {
+			readyAt := now
+			if w.ReadyAt != nil {
+				readyAt = w.ReadyAt.UTC()
+			}
+			t.State = StateReady
+			t.ReadyAt = &readyAt
+			changed = true
+
+			b.emit(Event{
+				Type:       "instance.ready",
+				Region:     t.Region,
+				Workload:   t.Workload,
+				InstanceID: t.ID,
+				GatewayID:  gw.ID,
+				Message:    fmt.Sprintf("Instance %s is taking work, %.0f seconds after launch.", t.ID, readyAt.Sub(t.LaunchedAt).Seconds()),
+				Data:       mustJSON(map[string]float64{"boot_seconds": readyAt.Sub(t.LaunchedAt).Seconds()}),
+			})
+			b.completeRecovery(t)
+		}
+
+	case wire.WorkerDraining, wire.WorkerDrained:
+		if t.State != StateDraining {
+			t.State = StateDraining
+			changed = true
+
+			reason := t.drainReason
+			if reason == "" {
+				reason = "drained"
+			}
+			b.emit(Event{
+				Type:       "instance.draining",
+				Region:     t.Region,
+				Workload:   t.Workload,
+				InstanceID: t.ID,
+				GatewayID:  gw.ID,
+				Message:    fmt.Sprintf("Instance %s stopped taking new work (%s).", t.ID, reason),
+				Data:       mustJSON(map[string]string{"reason": reason}),
+			})
+		}
+
+		if w.State == wire.WorkerDrained {
+			b.markRecoveryDrained(t.ID, now)
+			if !t.terminating {
+				t.terminating = true
+				reason := t.drainReason
+				if reason == "" {
+					reason = "drained"
+				}
+				*terminates = append(*terminates, terminateAction{id: t.ID, driver: t.Driver, reason: reason})
+			}
+		}
+
+	case wire.WorkerFailed:
+		if !t.terminating {
+			t.terminating = true
+			*terminates = append(*terminates, terminateAction{id: t.ID, driver: t.Driver, reason: "unhealthy"})
+		}
+	}
+
+	if changed {
+		b.saveInstance(t)
+	}
+}
+
+/**
+ * completeRecovery 把新 ready 的实例算作最早一次同服务同副本回收的替补, 调用方要持有 mu。
+ */
+func (b *Brain) completeRecovery(t *tracked) {
+	for i, r := range b.recoveries {
+		if r.workload != t.Workload || r.replica != t.Replica || r.ReclaimedInstanceID == t.ID {
+			continue
+		}
+		if t.ReadyAt.Before(r.NoticeAt) {
+			continue
+		}
+
+		readyAt := *t.ReadyAt
+		r.ReplacementInstanceID = t.ID
+		r.ReplacementReadyAt = &readyAt
+		r.RecoverySeconds = readyAt.Sub(r.NoticeAt).Seconds()
+		b.recoveries = append(b.recoveries[:i], b.recoveries[i+1:]...)
+
+		b.emit(Event{
+			Type:       "recovery.completed",
+			Region:     r.region,
+			Workload:   r.workload,
+			InstanceID: r.ReclaimedInstanceID,
+			Message: fmt.Sprintf(
+				"Reclaim of %s recovered by %s in %.0f seconds.",
+				r.ReclaimedInstanceID,
+				t.ID,
+				r.RecoverySeconds,
+			),
+			Data: mustJSON(r.Recovery),
+		})
+		return
+	}
+}
+
+/**
+ * markRecoveryDrained 记下被回收实例排空完成的时间, 调用方要持有 mu。
+ */
+func (b *Brain) markRecoveryDrained(id string, at time.Time) {
+	for _, r := range b.recoveries {
+		if r.ReclaimedInstanceID == id && r.DrainedAt == nil {
+			drainedAt := at
+			r.DrainedAt = &drainedAt
+			return
+		}
+	}
+}

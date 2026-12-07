@@ -122,6 +122,10 @@ func New(raw json.RawMessage) (*Provider, error) {
 	return p, nil
 }
 
+func (p *Provider) Regions(ctx context.Context) ([]string, error) {
+	return []string{"local"}, nil
+}
+
 /**
  * Offerings 只有一个地域 local、一种机型 process。
  */
@@ -156,6 +160,7 @@ func (p *Provider) Launch(ctx context.Context, spec cloud.LaunchSpec) (cloud.Ins
 	cmd.Env = append(os.Environ(), "GLEANER_LOCAL_METADATA="+p.baseURL+"/"+id)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	prepare(cmd)
 
 	inst := &instance{
 		info: cloud.Instance{
@@ -304,7 +309,7 @@ func (p *Provider) kill(inst *instance) error {
 	}
 	inst.info.State = cloud.StateStopping
 
-	err := inst.cmd.Process.Kill()
+	err := killTree(inst.cmd.Process)
 	if err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("local: kill %s: %w", inst.info.ID, err)
 	}
@@ -364,6 +369,8 @@ func (p *Provider) serveMetadata(w http.ResponseWriter, r *http.Request) {
 		switch r.PathValue("key") {
 		case "instance-id":
 			body = inst.info.ID
+		case "private-ip":
+			body = inst.info.PrivateIP
 		case "user-data":
 			body = inst.userData
 		case "spot/termination-time":

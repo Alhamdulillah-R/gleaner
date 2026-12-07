@@ -1,0 +1,148 @@
+package optimizer
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+/**
+ * Candidate 是一个可选的 (地域, 机型) 组合和它的实测数据。
+ */
+type Candidate struct {
+	Driver       string
+	Region       string
+	InstanceType string
+	CPU          int
+	MemoryGiB    float64
+	Arch         string
+	// 地域里各可用区的最低 spot 价
+	SpotPrice float64
+	// 实测 p95, 0 表示没测过
+	P95 time.Duration
+	// 每天被回收的次数
+	ReclaimsPerDay float64
+	RegionWeight   float64
+}
+
+func (c Candidate) Key() string {
+	return c.Driver + "/" + c.Region + "/" + c.InstanceType
+}
+
+/**
+ * Demand 是一个服务要的容量。
+ */
+type Demand struct {
+	Workload           string
+	TargetConcurrency  int
+	ConcurrencyPerCore int
+	SLAP95             time.Duration
+	// B 副本要单独扛住的峰值比例, 0 表示不要 B
+	ReplicaBShare float64
+}
+
+/**
+ * State 是算方案时的输入。
+ */
+type State struct {
+	Candidates []Candidate
+	// 每个地域最多开几台, key 是 RegionKey, 不在表里的地域不能开
+	MaxInstances    map[string]int
+	MaxPerHour      float64
+	StabilityWeight float64
+}
+
+/**
+ * Item 是方案里的一行: 某个服务的某个副本开几台什么机器。
+ */
+type Item struct {
+	Workload     string
+	Replica      string
+	Driver       string
+	Region       string
+	InstanceType string
+	Count        int
+	CostPerHour  float64
+}
+
+/**
+ * Plan 是期望的放置方案。
+ */
+type Plan struct {
+	Items            []Item
+	CostPerHour      float64
+	Feasible         bool
+	InfeasibleReason string
+	// 每个候选的有效成本, key 是 Candidate.Key
+	EffectiveCost map[string]float64
+}
+
+/**
+ * Optimizer 把候选和需求算成放置方案。
+ */
+type Optimizer interface {
+	Plan(ctx context.Context, state State, demands []Demand) (Plan, error)
+}
+
+func RegionKey(driver, region string) string {
+	return driver + "/" + region
+}
+
+/**
+ * Slots 是一台机器扣掉系统核后能同时接的请求数。
+ */
+func Slots(cpu, concurrencyPerCore int) int {
+	if cpu < 2 {
+		return 0
+	}
+	return (cpu - 1) * concurrencyPerCore
+}
+
+var (
+	optimizersMu sync.RWMutex
+	optimizers   = map[string]Optimizer{}
+)
+
+/**
+ * Register 注册一个 Optimizer 实现, 重名直接 panic。
+ */
+func Register(name string, o Optimizer) {
+	optimizersMu.Lock()
+	defer optimizersMu.Unlock()
+
+	if _, dup := optimizers[name]; dup {
+		panic(fmt.Sprintf("optimizer: %q registered twice", name))
+	}
+	optimizers[name] = o
+}
+
+/**
+ * Names 返回已注册的实现名, 按字母序。
+ */
+func Names() []string {
+	optimizersMu.RLock()
+	defer optimizersMu.RUnlock()
+
+	names := make([]string, 0, len(optimizers))
+	for name := range optimizers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+/**
+ * Open 按名字拿一个 Optimizer 实现。
+ */
+func Open(name string) (Optimizer, error) {
+	optimizersMu.RLock()
+	o, ok := optimizers[name]
+	optimizersMu.RUnlock()
+
+	if !ok {
+		return nil, fmt.Errorf("optimizer: unknown %q (registered: %v)", name, Names())
+	}
+	return o, nil
+}

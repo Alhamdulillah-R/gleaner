@@ -42,6 +42,10 @@ func (m *Metadata) InstanceID(ctx context.Context) (string, error) {
 	return m.require(ctx, "instance-id")
 }
 
+func (m *Metadata) PrivateIP(ctx context.Context) (string, error) {
+	return m.require(ctx, "private-ip")
+}
+
 func (m *Metadata) UserData(ctx context.Context) (string, error) {
 	return m.require(ctx, "user-data")
 }

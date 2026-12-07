@@ -1,0 +1,927 @@
+package brain
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/optimizer"
+	"github.com/Alhamdulillah-R/gleaner/wire"
+)
+
+/**
+ * routes 挂上对外 API 和给 gateway 的内部接口。
+ */
+func (b *Brain) routes() http.Handler {
+	api := http.NewServeMux()
+	api.HandleFunc("GET /overview", b.handleOverview)
+	api.HandleFunc("GET /gateways", b.handleListGateways)
+	api.HandleFunc("GET /gateways/{id}", b.handleGetGateway)
+	api.HandleFunc("GET /instances", b.handleListInstances)
+	api.HandleFunc("GET /instances/{id}", b.handleGetInstance)
+	api.HandleFunc("POST /instances/{id}/drain", b.handleDrainInstance)
+	api.HandleFunc("POST /instances/{id}/terminate", b.handleTerminateInstance)
+	api.HandleFunc("GET /workloads", b.handleListWorkloads)
+	api.HandleFunc("GET /placement/candidates", b.handleListCandidates)
+	api.HandleFunc("GET /placement/plan", b.handleGetPlan)
+	api.HandleFunc("POST /placement/preview", b.handlePreviewPlan)
+	api.HandleFunc("GET /events", b.handleListEvents)
+	api.HandleFunc("GET /events/stream", b.handleStreamEvents)
+	api.HandleFunc("GET /cost", b.handleGetCost)
+	api.HandleFunc("GET /metrics", b.handleGetMetric)
+	api.HandleFunc("GET /settings", b.handleGetSettings)
+	api.HandleFunc("PUT /settings", b.handlePutSettings)
+	api.HandleFunc("GET /settings/history", b.handleSettingsHistory)
+	api.HandleFunc("GET /tokens", b.handleListTokens)
+	api.HandleFunc("POST /tokens", b.handleCreateToken)
+	api.HandleFunc("DELETE /tokens/{id}", b.handleRevokeToken)
+	api.HandleFunc("GET /control", b.handleGetControl)
+	api.HandleFunc("POST /control/pause", b.handlePause)
+	api.HandleFunc("POST /control/resume", b.handleResume)
+	api.HandleFunc("POST /control/drain-all", b.handleDrainAll)
+	api.HandleFunc("POST /control/terminate-all", b.handleTerminateAll)
+	api.HandleFunc("GET /drivers", b.handleListDrivers)
+	api.HandleFunc("GET /drivers/{driver}/regions/{region}/offerings", b.handleListOfferings)
+	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
+	})
+
+	root := http.NewServeMux()
+	root.Handle("/api/v1/", b.withCORS(b.requireAdmin(http.StripPrefix("/api/v1", api))))
+	root.HandleFunc("POST /internal/v1/heartbeat", b.handleHeartbeat)
+	return root
+}
+
+func (b *Brain) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && slices.Contains(b.cfg.CORSOrigins, origin) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+			h.Set("Access-Control-Max-Age", "600")
+			h.Add("Vary", "Origin")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (b *Brain) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		// EventSource 带不了 header
+		if r.URL.Path == "/api/v1/events/stream" && token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if subtle.ConstantTimeCompare([]byte(token), []byte(b.cfg.AdminToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or wrong admin token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (b *Brain) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(token), []byte(b.cfg.GatewaySecret)) != 1 {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or wrong gateway secret")
+		return
+	}
+
+	var hb wire.GatewayHeartbeat
+	if !decodeJSON(w, r, &hb, false) {
+		return
+	}
+	if hb.ID == "" || hb.Driver == "" || hb.Region == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "id, driver and region are required")
+		return
+	}
+
+	resp, terminates := b.heartbeat(hb)
+	if len(terminates) > 0 {
+		go func() {
+			for _, a := range terminates {
+				b.terminate(context.Background(), a)
+			}
+		}()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (b *Brain) handleOverview(w http.ResponseWriter, r *http.Request) {
+	ov, err := b.overview(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (b *Brain) handleListGateways(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": b.gatewayViews(r.URL.Query().Get("region"))})
+}
+
+func (b *Brain) handleGetGateway(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	for _, gw := range b.gatewayViews("") {
+		if gw.ID == id {
+			writeJSON(w, http.StatusOK, gw)
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("gateway %q not found", id))
+}
+
+func (b *Brain) handleListInstances(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := q.Get("state")
+
+	var list []Instance
+	if state == string(StateTerminated) {
+		var err error
+		list, err = b.store.instancesTerminated(r.Context(), 500)
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
+	} else {
+		b.mu.Lock()
+		for _, t := range b.instances {
+			list = append(list, t.Instance)
+		}
+		b.mu.Unlock()
+		slices.SortFunc(list, func(x, y Instance) int {
+			return cmp.Or(y.LaunchedAt.Compare(x.LaunchedAt), cmp.Compare(x.ID, y.ID))
+		})
+	}
+
+	items := []Instance{}
+	for _, inst := range list {
+		if state != "" && string(inst.State) != state {
+			continue
+		}
+		if v := q.Get("region"); v != "" && inst.Region != v {
+			continue
+		}
+		if v := q.Get("workload"); v != "" && inst.Workload != v {
+			continue
+		}
+		if v := q.Get("gateway_id"); v != "" && inst.GatewayID != v {
+			continue
+		}
+		items = append(items, inst)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (b *Brain) handleGetInstance(w http.ResponseWriter, r *http.Request) {
+	inst, ok, err := b.findInstance(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("instance %q not found", r.PathValue("id")))
+		return
+	}
+	writeJSON(w, http.StatusOK, inst)
+}
+
+/**
+ * findInstance 先查内存里活着的, 再查库里已释放的。
+ */
+func (b *Brain) findInstance(ctx context.Context, id string) (Instance, bool, error) {
+	b.mu.Lock()
+	t, ok := b.instances[id]
+	var inst Instance
+	if ok {
+		inst = t.Instance
+	}
+	b.mu.Unlock()
+
+	if ok {
+		return inst, true, nil
+	}
+	return b.store.instance(ctx, id)
+}
+
+func (b *Brain) handleDrainInstance(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	b.mu.Lock()
+	t, ok := b.instances[id]
+	if !ok {
+		b.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("instance %q is not running", id))
+		return
+	}
+
+	var terminates []terminateAction
+	if !t.terminating && !t.drainRequested && t.State != StateDraining {
+		b.retire(t, "manual", &terminates)
+	}
+	inst := t.Instance
+	b.mu.Unlock()
+
+	for _, a := range terminates {
+		b.terminate(r.Context(), a)
+	}
+	writeJSON(w, http.StatusAccepted, inst)
+}
+
+func (b *Brain) handleTerminateInstance(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	b.mu.Lock()
+	t, ok := b.instances[id]
+	if !ok {
+		b.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("instance %q is not running", id))
+		return
+	}
+	alreadyTerminating := t.terminating
+	t.terminating = true
+	driver := t.Driver
+	b.mu.Unlock()
+
+	if !alreadyTerminating {
+		b.terminate(r.Context(), terminateAction{id: id, driver: driver, reason: "manual"})
+	}
+
+	inst, _, err := b.findInstance(r.Context(), id)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, inst)
+}
+
+func (b *Brain) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": b.workloadViews()})
+}
+
+func (b *Brain) handleListCandidates(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	currency := b.settings.Budget.Currency
+	items := b.candidateViews(b.settings)
+	b.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"currency": currency, "items": items})
+}
+
+func (b *Brain) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	view := b.planView(b.settings, b.plan, b.planAt)
+	b.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (b *Brain) handlePreviewPlan(w http.ResponseWriter, r *http.Request) {
+	var body SettingsBody
+	if !decodeJSON(w, r, &body, true) {
+		return
+	}
+
+	err := validateSettings(body, b.driverNames())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+
+	opt, err := optimizer.Open(body.Placement.Optimizer)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+
+	b.mu.Lock()
+	draft := Settings{SettingsBody: body, Version: b.settings.Version}
+	state := b.optimizerState(draft)
+	b.mu.Unlock()
+
+	plan, err := opt.Plan(r.Context(), state, demands(draft))
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+
+	b.mu.Lock()
+	view := b.planView(draft, plan, time.Now().UTC())
+	b.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (b *Brain) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	limit := 100
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "limit must be between 1 and 500")
+			return
+		}
+		limit = n
+	}
+
+	var types []string
+	if v := q.Get("type"); v != "" {
+		types = strings.Split(v, ",")
+	}
+
+	var since, until time.Time
+	if v := q.Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "since must be an RFC 3339 time")
+			return
+		}
+		since = t
+	}
+	if v := q.Get("until"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "until must be an RFC 3339 time")
+			return
+		}
+		until = t
+	}
+
+	events, err := b.store.listEvents(r.Context(), eventFilter{
+		Region:     q.Get("region"),
+		Workload:   q.Get("workload"),
+		Types:      types,
+		InstanceID: q.Get("instance_id"),
+		Before:     q.Get("before"),
+		Since:      since,
+		Until:      until,
+		Limit:      limit,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+
+	var nextBefore *string
+	if len(events) == limit {
+		last := events[len(events)-1].ID
+		nextBefore = &last
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": events, "next_before": nextBefore})
+}
+
+/**
+ * handleStreamEvents 先订阅再补发 Last-Event-ID 之后的事件, 按 ID 去重。
+ */
+func (b *Brain) handleStreamEvents(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+
+	live, cancel := b.subscribe()
+	defer cancel()
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	lastSent := r.Header.Get("Last-Event-ID")
+	send := func(e Event) bool {
+		if lastSent != "" && e.ID <= lastSent {
+			return true
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
+			log.Printf("[Error] brain: encode event %s: %v", e.ID, err)
+			return true
+		}
+
+		// 不写 event 字段, 浏览器统一当 message 收, 新类型不用重新注册
+		_, err = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", e.ID, data)
+		if err != nil {
+			return false
+		}
+		lastSent = e.ID
+		return rc.Flush() == nil
+	}
+
+	// 补发断线期间的事件
+	for lastSent != "" {
+		missed, err := b.store.listEvents(r.Context(), eventFilter{After: lastSent, Limit: 500})
+		if err != nil {
+			log.Printf("[Warning] brain: replay events: %v", err)
+			return
+		}
+		for _, e := range missed {
+			if !send(e) {
+				return
+			}
+		}
+		if len(missed) < 500 {
+			break
+		}
+	}
+
+	_, err := io.WriteString(w, ": connected\n\n")
+	if err != nil || rc.Flush() != nil {
+		return
+	}
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			_, err := io.WriteString(w, ": ping\n\n")
+			if err != nil || rc.Flush() != nil {
+				return
+			}
+		case e, ok := <-live:
+			if !ok {
+				return
+			}
+			if !send(e) {
+				return
+			}
+		}
+	}
+}
+
+func (b *Brain) handleGetCost(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, to, ok := parseRange(w, q.Get("from"), q.Get("to"))
+	if !ok {
+		return
+	}
+
+	groupBy := q.Get("group_by")
+	if !slices.Contains([]string{"day", "region", "instance_type", "workload"}, groupBy) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "group_by must be one of day, region, instance_type, workload")
+		return
+	}
+
+	report, err := b.costReport(r.Context(), from, to, groupBy)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (b *Brain) handleGetMetric(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, to, ok := parseRange(w, q.Get("from"), q.Get("to"))
+	if !ok {
+		return
+	}
+
+	step := 60
+	if v := q.Get("step"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 10 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "step must be an integer of at least 10")
+			return
+		}
+		step = n
+	}
+
+	groupBy := q.Get("group_by")
+	if groupBy != "" && !slices.Contains([]string{"region", "instance_type", "workload", "gateway"}, groupBy) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "group_by must be one of region, instance_type, workload, gateway")
+		return
+	}
+
+	series, err := b.metric(r.Context(), q.Get("name"), from, to, step, groupBy, q.Get("region"), q.Get("workload"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, series)
+}
+
+func (b *Brain) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	s := b.settings
+	b.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, s)
+}
+
+func (b *Brain) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var next Settings
+	if !decodeJSON(w, r, &next, true) {
+		return
+	}
+
+	err := validateSettings(next.SettingsBody, b.driverNames())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	prev := b.settings
+	if next.Version != prev.Version {
+		writeError(w, http.StatusConflict, "version_conflict", fmt.Sprintf("settings are at version %d, not %d", prev.Version, next.Version))
+		return
+	}
+
+	changes, err := diffSettings(prev.SettingsBody, next.SettingsBody)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	if len(changes) == 0 {
+		writeJSON(w, http.StatusOK, prev)
+		return
+	}
+
+	next.Version = prev.Version + 1
+	err = b.store.saveSettings(r.Context(), next, "admin", changes)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	b.settings = next
+
+	b.emit(Event{
+		Type:    "settings.changed",
+		Message: fmt.Sprintf("Settings changed to version %d (%d changes).", next.Version, len(changes)),
+		Data:    mustJSON(map[string]any{"version": next.Version, "changes": changes}),
+	})
+
+	if versionsChanged(prev.SettingsBody, next.SettingsBody) {
+		b.rollout = true
+		b.emit(Event{
+			Type:    "rollout.started",
+			Message: fmt.Sprintf("Settings version %d changes a workload or image version, replacing outdated instances.", next.Version),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, next)
+}
+
+/**
+ * versionsChanged 判断服务版本或镜像版本有没有变。
+ */
+func versionsChanged(prev, next SettingsBody) bool {
+	versions := func(s SettingsBody) map[string]string {
+		m := map[string]string{}
+		for _, w := range s.Workloads {
+			m["w/"+w.Name] = w.Version
+		}
+		for _, img := range s.Images {
+			m["i/"+optimizer.RegionKey(img.Driver, img.Region)] = img.Version
+		}
+		return m
+	}
+
+	before := versions(prev)
+	for k, v := range versions(next) {
+		if old, ok := before[k]; ok && old != v {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Brain) handleSettingsHistory(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "limit must be between 1 and 200")
+			return
+		}
+		limit = n
+	}
+
+	items, err := b.store.settingsHistory(r.Context(), limit)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (b *Brain) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	items, err := b.store.listTokens(r.Context())
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (b *Brain) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &body, true) {
+		return
+	}
+	if body.Name == "" || len(body.Name) > 64 {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "name must be 1 to 64 characters")
+		return
+	}
+
+	secret := "glc_" + rand.Text()
+	hash := sha256.Sum256([]byte(secret))
+	created := TokenCreated{
+		Token: Token{
+			ID:        "tok_" + strings.ToLower(rand.Text()[:12]),
+			Name:      body.Name,
+			Prefix:    secret[:8],
+			CreatedAt: time.Now().UTC(),
+		},
+		Secret: secret,
+	}
+
+	err := b.store.createToken(r.Context(), created.Token, hex.EncodeToString(hash[:]))
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (b *Brain) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
+	found, err := b.store.revokeToken(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("token %q not found", r.PathValue("id")))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (b *Brain) handleGetControl(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	state := b.control
+	b.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (b *Brain) handlePause(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &body, true) {
+		return
+	}
+
+	state, err := b.setPaused(r.Context(), true, body.Reason)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (b *Brain) handleResume(w http.ResponseWriter, r *http.Request) {
+	state, err := b.setPaused(r.Context(), false, "")
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (b *Brain) handleDrainAll(w http.ResponseWriter, r *http.Request) {
+	if !requireConfirm(w, r, "drain-all") {
+		return
+	}
+
+	state, err := b.setPaused(r.Context(), true, "drain-all")
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+
+	b.mu.Lock()
+	var terminates []terminateAction
+	for _, t := range b.instances {
+		if !t.terminating && !t.drainRequested && t.State != StateDraining {
+			b.retire(t, "manual", &terminates)
+		}
+	}
+	b.mu.Unlock()
+
+	go b.execute(context.Background(), nil, terminates)
+	writeJSON(w, http.StatusAccepted, state)
+}
+
+func (b *Brain) handleTerminateAll(w http.ResponseWriter, r *http.Request) {
+	if !requireConfirm(w, r, "terminate-all") {
+		return
+	}
+
+	state, err := b.setPaused(r.Context(), true, "terminate-all")
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+
+	b.mu.Lock()
+	var terminates []terminateAction
+	for _, t := range b.instances {
+		if !t.terminating {
+			t.terminating = true
+			terminates = append(terminates, terminateAction{id: t.ID, driver: t.Driver, reason: "manual"})
+		}
+	}
+	b.mu.Unlock()
+
+	go b.execute(context.Background(), nil, terminates)
+	writeJSON(w, http.StatusAccepted, state)
+}
+
+/**
+ * setPaused 切换暂停状态并落库, 状态没变时不发事件。
+ */
+func (b *Brain) setPaused(ctx context.Context, paused bool, reason string) (ControlState, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.control.Paused == paused {
+		return b.control, nil
+	}
+
+	next := ControlState{Paused: paused}
+	if paused {
+		now := time.Now().UTC()
+		next.PausedAt = &now
+		next.PausedReason = reason
+	}
+
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return ControlState{}, fmt.Errorf("brain: encode control state: %w", err)
+	}
+	err = b.store.setKV(ctx, "control", string(raw))
+	if err != nil {
+		return ControlState{}, err
+	}
+	b.control = next
+
+	if paused {
+		b.emit(Event{
+			Type:     "control.paused",
+			Severity: "warning",
+			Message:  "Automatic scaling paused: " + cmp.Or(reason, "no reason given") + ".",
+		})
+	} else {
+		b.emit(Event{
+			Type:    "control.resumed",
+			Message: "Automatic scaling resumed.",
+		})
+	}
+	return next, nil
+}
+
+func (b *Brain) handleListDrivers(w http.ResponseWriter, r *http.Request) {
+	items := []Driver{}
+	for _, name := range b.driverNames() {
+		regions, err := b.providers[name].Regions(r.Context())
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "driver_error", fmt.Sprintf("%s: %v", name, err))
+			return
+		}
+		items = append(items, Driver{Name: name, Regions: regions})
+	}
+	slices.SortFunc(items, func(x, y Driver) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (b *Brain) handleListOfferings(w http.ResponseWriter, r *http.Request) {
+	p, ok := b.providers[r.PathValue("driver")]
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("driver %q is not configured", r.PathValue("driver")))
+		return
+	}
+
+	list, err := p.Offerings(r.Context(), r.PathValue("region"))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "driver_error", err.Error())
+		return
+	}
+
+	items := []Offering{}
+	for _, off := range list {
+		items = append(items, Offering{
+			Region:       off.Region,
+			Zone:         off.Zone,
+			InstanceType: off.InstanceType,
+			CPU:          off.CPU,
+			MemoryGiB:    off.MemoryGiB,
+			Arch:         off.Arch,
+			PricePerHour: off.PricePerHour,
+			Currency:     off.Currency,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func requireConfirm(w http.ResponseWriter, r *http.Request, action string) bool {
+	var body struct {
+		Confirm string `json:"confirm"`
+	}
+	if !decodeJSON(w, r, &body, true) {
+		return false
+	}
+	if body.Confirm != action {
+		writeError(w, http.StatusBadRequest, "confirm_required", fmt.Sprintf("set confirm to %q to run this action", action))
+		return false
+	}
+	return true
+}
+
+func parseRange(w http.ResponseWriter, fromRaw, toRaw string) (time.Time, time.Time, bool) {
+	from, err := time.Parse(time.RFC3339, fromRaw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "from must be an RFC 3339 time")
+		return time.Time{}, time.Time{}, false
+	}
+	to, err := time.Parse(time.RFC3339, toRaw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "to must be an RFC 3339 time")
+		return time.Time{}, time.Time{}, false
+	}
+	if !to.After(from) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "to must be after from")
+		return time.Time{}, time.Time{}, false
+	}
+	return from.UTC(), to.UTC(), true
+}
+
+/**
+ * decodeJSON 读请求体, strict 时拒绝未知字段, 失败时已写好错误响应。
+ */
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any, strict bool) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+
+	err := dec.Decode(v)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "bad JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+
+	err := json.NewEncoder(w).Encode(v)
+	if err != nil && !errors.Is(err, http.ErrHandlerTimeout) {
+		log.Printf("[Warning] brain: write response: %v", err)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]string{
+			"code":    code,
+			"message": message,
+		},
+	})
+}
+
+func writeInternal(w http.ResponseWriter, err error) {
+	log.Printf("[Error] brain: %v", err)
+	writeError(w, http.StatusInternalServerError, "internal", err.Error())
+}

@@ -1,0 +1,329 @@
+package brain
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// 这里的类型和 api/openapi.yaml 一一对应, 改一边要同步改另一边
+
+type InstanceState string
+
+const (
+	StateLaunching   InstanceState = "launching"
+	StateRegistering InstanceState = "registering"
+	StateReady       InstanceState = "ready"
+	StateDraining    InstanceState = "draining"
+	StateTerminated  InstanceState = "terminated"
+)
+
+type Instance struct {
+	ID                string        `json:"id"`
+	Driver            string        `json:"driver"`
+	Region            string        `json:"region"`
+	Zone              string        `json:"zone"`
+	InstanceType      string        `json:"instance_type"`
+	CPU               int           `json:"cpu"`
+	MemoryGiB         float64       `json:"memory_gib"`
+	Arch              string        `json:"arch"`
+	State             InstanceState `json:"state"`
+	PricePerHour      float64       `json:"price_per_hour"`
+	Currency          string        `json:"currency"`
+	GatewayID         string        `json:"gateway_id,omitempty"`
+	Workload          string        `json:"workload,omitempty"`
+	Replica           string        `json:"replica,omitempty"`
+	WorkloadVersion   string        `json:"workload_version,omitempty"`
+	ImageVersion      string        `json:"image_version,omitempty"`
+	PrivateIP         string        `json:"private_ip,omitempty"`
+	LaunchedAt        time.Time     `json:"launched_at"`
+	ReadyAt           *time.Time    `json:"ready_at,omitempty"`
+	ReclaimNoticeAt   *time.Time    `json:"reclaim_notice_at,omitempty"`
+	TerminatedAt      *time.Time    `json:"terminated_at,omitempty"`
+	TerminationReason string        `json:"termination_reason,omitempty"`
+	ThroughputPerS    *float64      `json:"throughput_per_s"`
+	P95Ms             *float64      `json:"p95_ms"`
+}
+
+type Gateway struct {
+	ID              string         `json:"id"`
+	Driver          string         `json:"driver"`
+	Region          string         `json:"region"`
+	Status          string         `json:"status"`
+	PublicAddr      string         `json:"public_addr"`
+	PrivateAddr     string         `json:"private_addr"`
+	Version         string         `json:"version"`
+	LastHeartbeatAt *time.Time     `json:"last_heartbeat_at,omitempty"`
+	Capacity        int            `json:"capacity"`
+	InFlight        int            `json:"in_flight"`
+	Workers         GatewayWorkers `json:"workers"`
+}
+
+type GatewayWorkers struct {
+	Ready       int `json:"ready"`
+	Draining    int `json:"draining"`
+	Registering int `json:"registering"`
+}
+
+type Alert struct {
+	ID         string    `json:"id"`
+	Severity   string    `json:"severity"`
+	Kind       string    `json:"kind"`
+	Message    string    `json:"message"`
+	Since      time.Time `json:"since"`
+	GatewayID  string    `json:"gateway_id,omitempty"`
+	InstanceID string    `json:"instance_id,omitempty"`
+}
+
+type Overview struct {
+	Paused    bool               `json:"paused"`
+	Instances OverviewInstances  `json:"instances"`
+	Spend     OverviewSpend      `json:"spend"`
+	Workloads []OverviewWorkload `json:"workloads"`
+	Alerts    []Alert            `json:"alerts"`
+}
+
+type OverviewInstances struct {
+	Total   int            `json:"total"`
+	ByState map[string]int `json:"by_state"`
+}
+
+type OverviewSpend struct {
+	Currency           string   `json:"currency"`
+	PerHourNow         float64  `json:"per_hour_now"`
+	Today              float64  `json:"today"`
+	ThisMonth          float64  `json:"this_month"`
+	MonthEndProjection float64  `json:"month_end_projection"`
+	CapPerHour         *float64 `json:"cap_per_hour"`
+	CapPerDay          *float64 `json:"cap_per_day"`
+}
+
+type OverviewWorkload struct {
+	Name               string `json:"name"`
+	CurrentConcurrency int    `json:"current_concurrency"`
+	TargetConcurrency  int    `json:"target_concurrency"`
+}
+
+type WorkloadStatus struct {
+	Name               string          `json:"name"`
+	Version            string          `json:"version"`
+	TargetConcurrency  int             `json:"target_concurrency"`
+	CurrentConcurrency int             `json:"current_concurrency"`
+	SLAP95Ms           int             `json:"sla_p95_ms"`
+	P95Ms              *float64        `json:"p95_ms"`
+	ThroughputPerS     *float64        `json:"throughput_per_s"`
+	Replicas           []ReplicaStatus `json:"replicas"`
+}
+
+type ReplicaStatus struct {
+	Replica      string  `json:"replica"`
+	Region       string  `json:"region,omitempty"`
+	InstanceType string  `json:"instance_type,omitempty"`
+	Instances    int     `json:"instances"`
+	Concurrency  int     `json:"concurrency"`
+	TrafficShare float64 `json:"traffic_share"`
+}
+
+type Candidate struct {
+	Driver                string   `json:"driver"`
+	Region                string   `json:"region"`
+	InstanceType          string   `json:"instance_type"`
+	CPU                   int      `json:"cpu"`
+	MemoryGiB             float64  `json:"memory_gib"`
+	Arch                  string   `json:"arch"`
+	SpotPrice             float64  `json:"spot_price"`
+	Stock                 *string  `json:"stock"`
+	ThroughputPerInstance *float64 `json:"throughput_per_instance"`
+	P95Ms                 *float64 `json:"p95_ms"`
+	ReclaimsPerDay        *float64 `json:"reclaims_per_day"`
+	RegionWeight          float64  `json:"region_weight"`
+	EffectiveCost         *float64 `json:"effective_cost"`
+	Status                string   `json:"status"`
+	ExcludedReason        string   `json:"excluded_reason,omitempty"`
+}
+
+type Plan struct {
+	GeneratedAt      time.Time  `json:"generated_at"`
+	SettingsVersion  int        `json:"settings_version"`
+	Currency         string     `json:"currency"`
+	CostPerHour      float64    `json:"cost_per_hour"`
+	Feasible         bool       `json:"feasible"`
+	InfeasibleReason string     `json:"infeasible_reason,omitempty"`
+	Items            []PlanItem `json:"items"`
+}
+
+type PlanItem struct {
+	Workload     string  `json:"workload"`
+	Replica      string  `json:"replica"`
+	Driver       string  `json:"driver"`
+	Region       string  `json:"region"`
+	InstanceType string  `json:"instance_type"`
+	CurrentCount int     `json:"current_count"`
+	DesiredCount int     `json:"desired_count"`
+	CostPerHour  float64 `json:"cost_per_hour"`
+}
+
+type Event struct {
+	ID         string          `json:"id"`
+	At         time.Time       `json:"at"`
+	Type       string          `json:"type"`
+	Severity   string          `json:"severity"`
+	Region     string          `json:"region,omitempty"`
+	Workload   string          `json:"workload,omitempty"`
+	InstanceID string          `json:"instance_id,omitempty"`
+	GatewayID  string          `json:"gateway_id,omitempty"`
+	Message    string          `json:"message"`
+	Data       json.RawMessage `json:"data"`
+}
+
+type Recovery struct {
+	ReclaimedInstanceID   string     `json:"reclaimed_instance_id"`
+	ReplacementInstanceID string     `json:"replacement_instance_id,omitempty"`
+	NoticeAt              time.Time  `json:"notice_at"`
+	DrainedAt             *time.Time `json:"drained_at,omitempty"`
+	ReplacementReadyAt    *time.Time `json:"replacement_ready_at,omitempty"`
+	RecoverySeconds       float64    `json:"recovery_seconds"`
+	// 数据面还没接上时为 null
+	FailedRequests *int `json:"failed_requests"`
+}
+
+type CostReport struct {
+	Currency           string    `json:"currency"`
+	From               time.Time `json:"from"`
+	To                 time.Time `json:"to"`
+	Total              float64   `json:"total"`
+	MonthEndProjection float64   `json:"month_end_projection"`
+	Rows               []CostRow `json:"rows"`
+}
+
+type CostRow struct {
+	Key           string  `json:"key"`
+	Amount        float64 `json:"amount"`
+	InstanceHours float64 `json:"instance_hours"`
+}
+
+type MetricSeries struct {
+	Name   string        `json:"name"`
+	Unit   string        `json:"unit"`
+	Step   int           `json:"step"`
+	Series []MetricGroup `json:"series"`
+}
+
+type MetricGroup struct {
+	Labels map[string]string `json:"labels"`
+	Points [][2]any          `json:"points"`
+}
+
+type Settings struct {
+	SettingsBody
+	Version int `json:"version"`
+}
+
+type SettingsBody struct {
+	Regions   []RegionSettings   `json:"regions"`
+	Budget    BudgetSettings     `json:"budget"`
+	Placement PlacementSettings  `json:"placement"`
+	Workloads []WorkloadSettings `json:"workloads"`
+	Images    []ImageSettings    `json:"images"`
+	Gateway   GatewaySettings    `json:"gateway"`
+}
+
+type RegionSettings struct {
+	Driver           string   `json:"driver"`
+	Region           string   `json:"region"`
+	Enabled          bool     `json:"enabled"`
+	PreferenceWeight float64  `json:"preference_weight"`
+	MaxInstances     int      `json:"max_instances"`
+	InstanceTypes    []string `json:"instance_types"`
+	MaxSpotPrice     *float64 `json:"max_spot_price"`
+}
+
+type BudgetSettings struct {
+	Currency               string  `json:"currency"`
+	MaxPerHour             float64 `json:"max_per_hour"`
+	MaxPerDay              float64 `json:"max_per_day"`
+	RegisterTimeoutMinutes int     `json:"register_timeout_minutes"`
+}
+
+type PlacementSettings struct {
+	Optimizer        string  `json:"optimizer"`
+	StabilityWeight  float64 `json:"stability_weight"`
+	BenchmarkMinutes int     `json:"benchmark_minutes"`
+}
+
+type WorkloadSettings struct {
+	Name               string      `json:"name"`
+	Kind               string      `json:"kind"`
+	Image              string      `json:"image,omitempty"`
+	Command            []string    `json:"command,omitempty"`
+	Version            string      `json:"version"`
+	Port               int         `json:"port"`
+	HealthCheck        HealthCheck `json:"health_check"`
+	ConcurrencyPerCore int         `json:"concurrency_per_core"`
+	TargetConcurrency  int         `json:"target_concurrency"`
+	SLAP95Ms           int         `json:"sla_p95_ms"`
+	ReplicaBPeakShare  float64     `json:"replica_b_peak_share"`
+}
+
+type HealthCheck struct {
+	Path            string `json:"path"`
+	IntervalSeconds int    `json:"interval_seconds"`
+}
+
+type ImageSettings struct {
+	Driver  string `json:"driver"`
+	Region  string `json:"region"`
+	ImageID string `json:"image_id"`
+	Version string `json:"version"`
+}
+
+type GatewaySettings struct {
+	RelayCacheAllowlist []string `json:"relay_cache_allowlist"`
+}
+
+type SettingsRevision struct {
+	Version   int              `json:"version"`
+	At        time.Time        `json:"at"`
+	ChangedBy string           `json:"changed_by"`
+	Changes   []SettingsChange `json:"changes"`
+}
+
+type SettingsChange struct {
+	Path string `json:"path"`
+	Old  any    `json:"old"`
+	New  any    `json:"new"`
+}
+
+type Token struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+type TokenCreated struct {
+	Token
+	Secret string `json:"secret"`
+}
+
+type ControlState struct {
+	Paused       bool       `json:"paused"`
+	PausedAt     *time.Time `json:"paused_at,omitempty"`
+	PausedReason string     `json:"paused_reason,omitempty"`
+}
+
+type Driver struct {
+	Name    string   `json:"name"`
+	Regions []string `json:"regions"`
+}
+
+type Offering struct {
+	Region       string  `json:"region"`
+	Zone         string  `json:"zone"`
+	InstanceType string  `json:"instance_type"`
+	CPU          int     `json:"cpu"`
+	MemoryGiB    float64 `json:"memory_gib"`
+	Arch         string  `json:"arch"`
+	PricePerHour float64 `json:"price_per_hour"`
+	Currency     string  `json:"currency"`
+}

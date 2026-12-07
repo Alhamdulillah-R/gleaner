@@ -203,9 +203,8 @@ paths:
     get:
       tags: [placement]
       summary: Every (region, instance type) the optimizer considers, with measured data
+      description: Effective cost is per usable core, so the ranking is the same for every workload.
       operationId: listCandidates
-      parameters:
-        - $ref: "#/components/parameters/Workload"
       responses:
         "200":
           description: OK
@@ -274,6 +273,14 @@ paths:
           in: query
           description: Return events older than this event ID, for pagination.
           schema: { type: string }
+        - name: since
+          in: query
+          description: Only events at or after this time.
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          description: Only events before this time.
+          schema: { type: string, format: date-time }
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
@@ -300,9 +307,11 @@ paths:
       tags: [events]
       summary: Live events as Server-Sent Events
       description: |
-        Each SSE message has `id` set to the event ID, `event` set to the event type and
-        `data` set to the `Event` JSON. Reconnect with the `Last-Event-ID` header to resume
-        without gaps. The server sends a `ping` comment every 15 seconds.
+        Each SSE message has `id` set to the event ID and `data` set to the `Event` JSON.
+        There is no `event` field, so every message arrives as a plain `message` event and
+        new event types need no extra listener; read the type from `data.type`.
+        Reconnect with the `Last-Event-ID` header to resume without gaps. The server sends
+        a `ping` comment every 15 seconds.
 
         Browsers cannot set headers on `EventSource`, so this endpoint also accepts the
         admin token as the `token` query parameter.
@@ -788,6 +797,7 @@ components:
         gateway_id: { type: [string, "null"] }
         workload: { type: [string, "null"] }
         replica: { type: [string, "null"], enum: [A, B, null] }
+        workload_version: { type: [string, "null"] }
         image_version: { type: [string, "null"] }
         private_ip: { type: [string, "null"] }
         launched_at: { type: string, format: date-time }
@@ -796,7 +806,16 @@ components:
         terminated_at: { type: [string, "null"], format: date-time }
         termination_reason:
           type: [string, "null"]
-          enum: [reclaimed, drained, manual, register_timeout, rollout, budget, null]
+          description: |
+            reclaimed: the cloud reclaimed it, or it was released early after draining on a reclaim notice.
+            scaled_down: no longer needed by the plan.
+            rollout: replaced by an instance on the current version.
+            drained: drained by its gateway without a request from the brain.
+            manual: released or drained from the API.
+            register_timeout: never registered at its gateway in time.
+            unhealthy: failed its health check three times in a row.
+            lost: disappeared from the cloud without a reclaim notice.
+          enum: [reclaimed, scaled_down, rollout, drained, manual, register_timeout, unhealthy, lost, null]
         throughput_per_s:
           type: [number, "null"]
           description: Completed requests per second over the last 5 minutes.
@@ -934,7 +953,7 @@ components:
     Recovery:
       type: object
       description: One reclaim, from notice to a replacement taking work.
-      required: [reclaimed_instance_id, notice_at, recovery_seconds]
+      required: [reclaimed_instance_id, notice_at, recovery_seconds, failed_requests]
       properties:
         reclaimed_instance_id: { type: string }
         replacement_instance_id: { type: [string, "null"] }
@@ -945,8 +964,11 @@ components:
           type: number
           description: From notice to the replacement being ready.
         failed_requests:
-          type: integer
-          description: Requests that failed on the reclaimed instance and had to be retried.
+          type: [integer, "null"]
+          description: |
+            Requests that failed on the reclaimed instance and had to be retried.
+            Null means unknown, for example while the data plane is not reporting.
+            Never treat null as 0.
 
     CostReport:
       type: object
@@ -1088,21 +1110,30 @@ components:
 
     WorkloadSettings:
       type: object
-      required: [name, kind, image, version, health_check, concurrency_per_core, target_concurrency, sla_p95_ms, replica_b_peak_share]
+      required: [name, kind, version, port, health_check, concurrency_per_core, target_concurrency, sla_p95_ms, replica_b_peak_share]
       properties:
         name: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$" }
         kind:
           type: string
-          description: Name of a registered workload implementation.
+          description: Name of a registered workload implementation, `container` or `process`.
           examples: [container]
-        image: { type: string }
+        image:
+          type: string
+          description: Image to run. Required for kind `container`.
+        command:
+          type: array
+          description: Command line to run. Required for kind `process`, which is meant for local development.
+          items: { type: string }
         version: { type: string }
+        port:
+          type: integer
+          minimum: 0
+          description: Port the service listens on inside the container. Kind `process` gets a free port in the PORT environment variable and ignores this.
         health_check:
           type: object
-          required: [path, port, interval_seconds]
+          required: [path, interval_seconds]
           properties:
             path: { type: string, examples: [/healthz] }
-            port: { type: integer }
             interval_seconds: { type: integer, minimum: 1 }
         concurrency_per_core: { type: integer, minimum: 1 }
         target_concurrency: { type: integer, minimum: 0 }

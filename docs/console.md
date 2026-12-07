@@ -73,6 +73,21 @@ Cloud credentials are never shown or edited in the console. They live in the bra
 ## Live updates
 
 Open one `EventSource` to `/events/stream` for the whole app and fan events out to pages.
+Messages carry no SSE `event` field, so listen with `onmessage` and read the event type
+from `data.type`; new event types arrive without any change on the console side.
 On reconnect the browser resends `Last-Event-ID` automatically. Pages refetch the affected
 resource when a relevant event arrives. For example, an `instance.*` event invalidates the
 instance list and the overview.
+
+`GET /events` accepts `since` and `until` (RFC 3339) to bound a time range, for example
+the last 30 days of `recovery.completed`.
+
+`Recovery.failed_requests` is `null` while the data plane is not reporting. Show it as
+unknown and leave it out of totals; never count it as 0.
+
+## Running a real backend locally
+
+See "Try it locally" in the [README](../README.md). The example brain config allows the
+origins `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:4173` and
+`http://127.0.0.1:4173`. Instances are reclaimed at random about six times per hour each,
+so the Events page fills with real reclaims and recoveries within minutes.

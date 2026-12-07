@@ -74,6 +74,7 @@ type ReclaimNotice struct {
  * Provider 在控制面一侧对接一家云: 报价、开机、关机、列实例。
  */
 type Provider interface {
+	Regions(ctx context.Context) ([]string, error)
 	Offerings(ctx context.Context, region string) ([]Offering, error)
 	Launch(ctx context.Context, spec LaunchSpec) (Instance, error)
 	Terminate(ctx context.Context, ids []string) error
@@ -87,6 +88,7 @@ type Provider interface {
  */
 type Metadata interface {
 	InstanceID(ctx context.Context) (string, error)
+	PrivateIP(ctx context.Context) (string, error)
 	UserData(ctx context.Context) (string, error)
 	// 收到回收通知时送出一次, 之后或 ctx 结束时关闭 channel
 	WatchReclaim(ctx context.Context) (<-chan ReclaimNotice, error)

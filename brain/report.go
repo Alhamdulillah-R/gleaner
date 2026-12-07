@@ -1,0 +1,738 @@
+package brain
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"slices"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/cloud"
+	"github.com/Alhamdulillah-R/gleaner/optimizer"
+)
+
+/**
+ * regionCandidate 是一个 (地域, 机型) 的报价和回收统计。
+ */
+type regionCandidate struct {
+	optimizer.Candidate
+	excluded string
+	// 观测到的实例天数不够时为 false
+	reclaimsKnown bool
+}
+
+/**
+ * regionCandidates 列出所有启用地域里的机型, 调用方要持有 mu。
+ */
+func (b *Brain) regionCandidates(s Settings) []regionCandidate {
+	rates := b.reclaimRates()
+
+	var list []regionCandidate
+	for _, r := range s.Regions {
+		if !r.Enabled {
+			continue
+		}
+
+		best := map[string]cloud.Offering{}
+		for _, off := range b.offerings[optimizer.RegionKey(r.Driver, r.Region)] {
+			prev, ok := best[off.InstanceType]
+			if !ok || off.PricePerHour < prev.PricePerHour {
+				best[off.InstanceType] = off
+			}
+		}
+
+		for instanceType, off := range best {
+			c := regionCandidate{
+				Candidate: optimizer.Candidate{
+					Driver:       r.Driver,
+					Region:       r.Region,
+					InstanceType: instanceType,
+					CPU:          off.CPU,
+					MemoryGiB:    off.MemoryGiB,
+					Arch:         off.Arch,
+					SpotPrice:    off.PricePerHour,
+					RegionWeight: r.PreferenceWeight,
+				},
+			}
+
+			rate, known := rates[c.Key()]
+			c.ReclaimsPerDay = rate
+			c.reclaimsKnown = known
+
+			if len(r.InstanceTypes) > 0 && !slices.Contains(r.InstanceTypes, instanceType) {
+				c.excluded = "not in the allowed instance types"
+			}
+			if r.MaxSpotPrice != nil && off.PricePerHour > *r.MaxSpotPrice {
+				c.excluded = fmt.Sprintf("spot price %.4f is above the cap of %.4f", off.PricePerHour, *r.MaxSpotPrice)
+			}
+			if off.CPU < 2 {
+				c.excluded = "needs at least 2 vCPUs, one is reserved for the system"
+			}
+			list = append(list, c)
+		}
+	}
+
+	slices.SortFunc(list, func(x, y regionCandidate) int {
+		return cmp.Compare(x.Key(), y.Key())
+	})
+	return list
+}
+
+/**
+ * reclaimRates 按 (driver, 地域, 机型) 统计近 7 天每台每天的回收次数。
+ */
+func (b *Brain) reclaimRates() map[string]float64 {
+	now := time.Now().UTC()
+	from := now.Add(-7 * 24 * time.Hour)
+
+	list, err := b.store.instancesOverlapping(context.Background(), from, now)
+	if err != nil {
+		log.Printf("[Error] brain: %v", err)
+		return map[string]float64{}
+	}
+
+	days := map[string]float64{}
+	reclaims := map[string]float64{}
+	for _, inst := range list {
+		key := optimizer.RegionKey(inst.Driver, inst.Region) + "/" + inst.InstanceType
+		days[key] += overlap(inst, from, now).Hours() / 24
+		if inst.ReclaimNoticeAt != nil && inst.ReclaimNoticeAt.After(from) {
+			reclaims[key]++
+		}
+	}
+
+	rates := map[string]float64{}
+	for key, d := range days {
+		if d >= 0.5 {
+			rates[key] = reclaims[key] / d
+		}
+	}
+	return rates
+}
+
+/**
+ * optimizerState 组装给 optimizer 的输入, 调用方要持有 mu。
+ */
+func (b *Brain) optimizerState(s Settings) optimizer.State {
+	state := optimizer.State{
+		MaxInstances:    map[string]int{},
+		MaxPerHour:      s.Budget.MaxPerHour,
+		StabilityWeight: s.Placement.StabilityWeight,
+	}
+	for _, r := range s.Regions {
+		if r.Enabled {
+			state.MaxInstances[optimizer.RegionKey(r.Driver, r.Region)] = r.MaxInstances
+		}
+	}
+	for _, c := range b.regionCandidates(s) {
+		if c.excluded == "" {
+			state.Candidates = append(state.Candidates, c.Candidate)
+		}
+	}
+	return state
+}
+
+/**
+ * candidateViews 是 /placement/candidates 的内容, 调用方要持有 mu。
+ */
+func (b *Brain) candidateViews(s Settings) []Candidate {
+	views := []Candidate{}
+	for _, c := range b.regionCandidates(s) {
+		v := Candidate{
+			Driver:       c.Driver,
+			Region:       c.Region,
+			InstanceType: c.InstanceType,
+			CPU:          c.CPU,
+			MemoryGiB:    c.MemoryGiB,
+			Arch:         c.Arch,
+			SpotPrice:    c.SpotPrice,
+			RegionWeight: c.RegionWeight,
+			Status:       "unmeasured",
+		}
+		if c.reclaimsKnown {
+			rate := c.ReclaimsPerDay
+			v.ReclaimsPerDay = &rate
+		}
+		if cost, ok := b.plan.EffectiveCost[c.Key()]; ok {
+			v.EffectiveCost = &cost
+		}
+		if c.excluded != "" {
+			v.Status = "excluded"
+			v.ExcludedReason = c.excluded
+			v.EffectiveCost = nil
+		}
+		views = append(views, v)
+	}
+	return views
+}
+
+/**
+ * planView 把 optimizer 的方案和当前实例数合成 /placement/plan 的内容, 调用方要持有 mu。
+ */
+func (b *Brain) planView(s Settings, plan optimizer.Plan, at time.Time) Plan {
+	view := Plan{
+		GeneratedAt:      at,
+		SettingsVersion:  s.Version,
+		Currency:         s.Budget.Currency,
+		CostPerHour:      plan.CostPerHour,
+		Feasible:         plan.Feasible,
+		InfeasibleReason: plan.InfeasibleReason,
+		Items:            []PlanItem{},
+	}
+
+	current := map[groupKey]int{}
+	for _, t := range b.instances {
+		if t.State == StateDraining || t.terminating || t.drainRequested {
+			continue
+		}
+		current[groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}]++
+	}
+
+	listed := map[groupKey]bool{}
+	for _, item := range plan.Items {
+		k := groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}
+		listed[k] = true
+		view.Items = append(view.Items, PlanItem{
+			Workload:     item.Workload,
+			Replica:      item.Replica,
+			Driver:       item.Driver,
+			Region:       item.Region,
+			InstanceType: item.InstanceType,
+			CurrentCount: current[k],
+			DesiredCount: item.Count,
+			CostPerHour:  item.CostPerHour,
+		})
+	}
+
+	for k, n := range current {
+		if listed[k] {
+			continue
+		}
+		view.Items = append(view.Items, PlanItem{
+			Workload:     k.workload,
+			Replica:      k.replica,
+			Driver:       k.driver,
+			Region:       k.region,
+			InstanceType: k.instanceType,
+			CurrentCount: n,
+		})
+	}
+
+	slices.SortFunc(view.Items, func(x, y PlanItem) int {
+		return cmp.Or(
+			cmp.Compare(x.Workload, y.Workload),
+			cmp.Compare(x.Replica, y.Replica),
+			cmp.Compare(x.Region, y.Region),
+			cmp.Compare(x.InstanceType, y.InstanceType),
+		)
+	})
+	return view
+}
+
+/**
+ * readyCapacity 按服务汇总 gateway 报上来的 ready 容量, 调用方要持有 mu。
+ */
+func (b *Brain) readyCapacity() map[string]int {
+	capacity := map[string]int{}
+	for _, gw := range b.gateways {
+		if gw.Status != "online" {
+			continue
+		}
+		for _, w := range gw.workers {
+			if w.State == "ready" {
+				capacity[w.Workload] += w.Capacity
+			}
+		}
+	}
+	return capacity
+}
+
+func (b *Brain) overview(ctx context.Context) (Overview, error) {
+	now := time.Now().UTC()
+
+	b.mu.Lock()
+	s := b.settings
+	ov := Overview{
+		Paused: b.control.Paused,
+		Instances: OverviewInstances{
+			ByState: map[string]int{},
+		},
+		Workloads: []OverviewWorkload{},
+		Alerts:    []Alert{},
+	}
+	perHour := 0.0
+	for _, t := range b.instances {
+		ov.Instances.Total++
+		ov.Instances.ByState[string(t.State)]++
+		perHour += t.PricePerHour
+	}
+
+	capacity := b.readyCapacity()
+	for _, w := range s.Workloads {
+		ov.Workloads = append(ov.Workloads, OverviewWorkload{
+			Name:               w.Name,
+			CurrentConcurrency: capacity[w.Name],
+			TargetConcurrency:  w.TargetConcurrency,
+		})
+	}
+
+	for _, a := range b.alerts {
+		ov.Alerts = append(ov.Alerts, a)
+	}
+	b.mu.Unlock()
+
+	slices.SortFunc(ov.Alerts, func(x, y Alert) int {
+		return cmp.Or(x.Since.Compare(y.Since), cmp.Compare(x.ID, y.ID))
+	})
+
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	today, err := b.spendTotal(ctx, dayStart, now)
+	if err != nil {
+		return Overview{}, err
+	}
+	month, err := b.spendTotal(ctx, monthStart, now)
+	if err != nil {
+		return Overview{}, err
+	}
+
+	capHour := s.Budget.MaxPerHour
+	capDay := s.Budget.MaxPerDay
+	ov.Spend = OverviewSpend{
+		Currency:           s.Budget.Currency,
+		PerHourNow:         perHour,
+		Today:              today,
+		ThisMonth:          month,
+		MonthEndProjection: month + perHour*monthStart.AddDate(0, 1, 0).Sub(now).Hours(),
+		CapPerHour:         &capHour,
+		CapPerDay:          &capDay,
+	}
+	return ov, nil
+}
+
+func (b *Brain) workloadViews() []WorkloadStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	capacity := map[[2]string]int{}
+	for _, gw := range b.gateways {
+		if gw.Status != "online" {
+			continue
+		}
+		for _, w := range gw.workers {
+			if w.State == "ready" {
+				capacity[[2]string{w.Workload, w.Replica}] += w.Capacity
+			}
+		}
+	}
+
+	views := []WorkloadStatus{}
+	for _, w := range b.settings.Workloads {
+		view := WorkloadStatus{
+			Name:              w.Name,
+			Version:           w.Version,
+			TargetConcurrency: w.TargetConcurrency,
+			SLAP95Ms:          w.SLAP95Ms,
+			Replicas:          []ReplicaStatus{},
+		}
+
+		for _, replica := range []string{"A", "B"} {
+			rs := ReplicaStatus{
+				Replica:     replica,
+				Concurrency: capacity[[2]string{w.Name, replica}],
+			}
+			for _, item := range b.plan.Items {
+				if item.Workload == w.Name && item.Replica == replica {
+					rs.Region = item.Region
+					rs.InstanceType = item.InstanceType
+				}
+			}
+			for _, t := range b.instances {
+				if t.Workload == w.Name && t.Replica == replica && t.State != StateDraining {
+					rs.Instances++
+				}
+			}
+			if rs.Instances == 0 && rs.Region == "" {
+				continue
+			}
+			view.CurrentConcurrency += rs.Concurrency
+			view.Replicas = append(view.Replicas, rs)
+		}
+
+		// 客户端按容量加权分流
+		for i := range view.Replicas {
+			if view.CurrentConcurrency > 0 {
+				view.Replicas[i].TrafficShare = float64(view.Replicas[i].Concurrency) / float64(view.CurrentConcurrency)
+			}
+		}
+		views = append(views, view)
+	}
+	return views
+}
+
+func (b *Brain) gatewayViews(region string) []Gateway {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	views := []Gateway{}
+	for _, gw := range b.gateways {
+		if region == "" || gw.Region == region {
+			views = append(views, gw.Gateway)
+		}
+	}
+	slices.SortFunc(views, func(x, y Gateway) int {
+		return cmp.Compare(x.ID, y.ID)
+	})
+	return views
+}
+
+/**
+ * spendTotal 估算 [from, to) 里的总花费。
+ */
+func (b *Brain) spendTotal(ctx context.Context, from, to time.Time) (float64, error) {
+	report, err := b.costReport(ctx, from, to, "")
+	if err != nil {
+		return 0, err
+	}
+	return report.Total, nil
+}
+
+/**
+ * costReport 按开机时的报价乘实际运行时长估算花费, groupBy 为空时不分组。
+ */
+func (b *Brain) costReport(ctx context.Context, from, to time.Time, groupBy string) (CostReport, error) {
+	list, err := b.store.instancesOverlapping(ctx, from, to)
+	if err != nil {
+		return CostReport{}, err
+	}
+
+	b.mu.Lock()
+	currency := b.settings.Budget.Currency
+	b.mu.Unlock()
+
+	amounts := map[string]float64{}
+	hours := map[string]float64{}
+	report := CostReport{
+		Currency: currency,
+		From:     from,
+		To:       to,
+		Rows:     []CostRow{},
+	}
+
+	for _, inst := range list {
+		if groupBy != "day" {
+			h := overlap(inst, from, to).Hours()
+			key := ""
+			switch groupBy {
+			case "region":
+				key = inst.Region
+			case "instance_type":
+				key = inst.InstanceType
+			case "workload":
+				key = inst.Workload
+			}
+			hours[key] += h
+			amounts[key] += h * inst.PricePerHour
+			report.Total += h * inst.PricePerHour
+			continue
+		}
+
+		// 按 UTC 日拆开
+		day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+		for day.Before(to) {
+			next := day.AddDate(0, 0, 1)
+			h := overlap(inst, maxTime(day, from), minTime(next, to)).Hours()
+			if h > 0 {
+				key := day.Format(time.DateOnly)
+				hours[key] += h
+				amounts[key] += h * inst.PricePerHour
+				report.Total += h * inst.PricePerHour
+			}
+			day = next
+		}
+	}
+
+	if groupBy != "" {
+		for key, amount := range amounts {
+			report.Rows = append(report.Rows, CostRow{Key: key, Amount: amount, InstanceHours: hours[key]})
+		}
+		slices.SortFunc(report.Rows, func(x, y CostRow) int {
+			return cmp.Compare(x.Key, y.Key)
+		})
+	}
+
+	now := time.Now().UTC()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	month, err := b.spendMonth(ctx, monthStart, now, list, from, to)
+	if err != nil {
+		return CostReport{}, err
+	}
+
+	b.mu.Lock()
+	perHour := 0.0
+	for _, t := range b.instances {
+		perHour += t.PricePerHour
+	}
+	b.mu.Unlock()
+
+	report.MonthEndProjection = month + perHour*monthStart.AddDate(0, 1, 0).Sub(now).Hours()
+	return report, nil
+}
+
+/**
+ * spendMonth 算本月至今的花费, 查询区间已覆盖本月时复用已读出的实例。
+ */
+func (b *Brain) spendMonth(ctx context.Context, monthStart, now time.Time, list []Instance, from, to time.Time) (float64, error) {
+	if from.After(monthStart) || to.Before(now) {
+		var err error
+		list, err = b.store.instancesOverlapping(ctx, monthStart, now)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	total := 0.0
+	for _, inst := range list {
+		total += overlap(inst, monthStart, now).Hours() * inst.PricePerHour
+	}
+	return total, nil
+}
+
+/**
+ * overlap 是实例在 [from, to) 里活着的时长。
+ */
+func overlap(inst Instance, from, to time.Time) time.Duration {
+	end := time.Now().UTC()
+	if inst.TerminatedAt != nil {
+		end = *inst.TerminatedAt
+	}
+
+	start := maxTime(inst.LaunchedAt, from)
+	end = minTime(end, to)
+	if !end.After(start) {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+/**
+ * metric 取一条时间序列, 数据面指标在数据面接上前返回空序列。
+ */
+func (b *Brain) metric(ctx context.Context, name string, from, to time.Time, step int, groupBy, region, workloadName string) (MetricSeries, error) {
+	b.mu.Lock()
+	currency := b.settings.Budget.Currency
+	b.mu.Unlock()
+
+	units := map[string]string{
+		"capacity":         "concurrency",
+		"in_flight":        "requests",
+		"throughput":       "req/s",
+		"p95_ms":           "ms",
+		"error_rate":       "ratio",
+		"instances":        "count",
+		"spend_per_hour":   currency + "/h",
+		"reclaims":         "count",
+		"recovery_seconds": "s",
+	}
+	unit, ok := units[name]
+	if !ok {
+		return MetricSeries{}, fmt.Errorf("unknown metric %q", name)
+	}
+
+	result := MetricSeries{
+		Name:   name,
+		Unit:   unit,
+		Step:   step,
+		Series: []MetricGroup{},
+	}
+
+	var groups map[string][][2]any
+	var err error
+	switch name {
+	case "capacity", "in_flight", "instances", "spend_per_hour":
+		filter := map[string]string{}
+		if region != "" {
+			filter["region"] = region
+		}
+		if workloadName != "" {
+			filter["workload"] = workloadName
+		}
+		groups, err = b.store.series(ctx, name, from, to, step, groupBy, filter)
+
+	case "reclaims", "recovery_seconds":
+		groups, err = b.eventSeries(ctx, name, from, to, step, groupBy, region, workloadName)
+
+	default:
+		return result, nil
+	}
+	if err != nil {
+		return MetricSeries{}, err
+	}
+
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, k := range keys {
+		labels := map[string]string{}
+		if groupBy != "" {
+			labels[groupBy] = k
+		}
+		result.Series = append(result.Series, MetricGroup{Labels: labels, Points: groups[k]})
+	}
+	return result, nil
+}
+
+/**
+ * eventSeries 从事件里算回收次数和平均恢复耗时。
+ */
+func (b *Brain) eventSeries(ctx context.Context, name string, from, to time.Time, step int, groupBy, region, workloadName string) (map[string][][2]any, error) {
+	eventType := "instance.reclaim_notice"
+	if name == "recovery_seconds" {
+		eventType = "recovery.completed"
+	}
+
+	events, err := b.store.listEvents(ctx, eventFilter{
+		Region:   region,
+		Workload: workloadName,
+		Types:    []string{eventType},
+		Since:    from,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	type acc struct {
+		sum   float64
+		count float64
+	}
+	buckets := map[string]map[int64]*acc{}
+
+	for _, e := range events {
+		if !e.At.Before(to) {
+			continue
+		}
+
+		key := ""
+		switch groupBy {
+		case "region":
+			key = e.Region
+		case "workload":
+			key = e.Workload
+		case "gateway":
+			key = e.GatewayID
+		}
+
+		bucket := e.At.Unix() / int64(step) * int64(step)
+		if buckets[key] == nil {
+			buckets[key] = map[int64]*acc{}
+		}
+		a := buckets[key][bucket]
+		if a == nil {
+			a = &acc{}
+			buckets[key][bucket] = a
+		}
+
+		a.count++
+		if name == "recovery_seconds" {
+			var r Recovery
+			err := json.Unmarshal(e.Data, &r)
+			if err != nil {
+				log.Printf("[Warning] brain: event %s has bad recovery data: %v", e.ID, err)
+				continue
+			}
+			a.sum += r.RecoverySeconds
+		}
+	}
+
+	result := map[string][][2]any{}
+	for key, byBucket := range buckets {
+		stamps := make([]int64, 0, len(byBucket))
+		for ts := range byBucket {
+			stamps = append(stamps, ts)
+		}
+		slices.Sort(stamps)
+
+		for _, ts := range stamps {
+			a := byBucket[ts]
+			value := a.count
+			if name == "recovery_seconds" {
+				value = a.sum / a.count
+			}
+			result[key] = append(result[key], [2]any{ts, value})
+		}
+	}
+	return result, nil
+}
+
+/**
+ * sample 每分钟记一次容量、实例数和花费速率。
+ */
+func (b *Brain) sample(ctx context.Context) {
+	b.mu.Lock()
+	var samples []sample
+
+	type gwKey struct{ region, workload, gateway string }
+	capacity := map[gwKey]float64{}
+	inFlight := map[gwKey]float64{}
+	for _, gw := range b.gateways {
+		if gw.Status != "online" {
+			continue
+		}
+		for _, w := range gw.workers {
+			k := gwKey{gw.Region, w.Workload, gw.ID}
+			inFlight[k] += float64(w.InFlight)
+			if w.State == "ready" {
+				capacity[k] += float64(w.Capacity)
+			}
+		}
+	}
+	for k, v := range capacity {
+		samples = append(samples, sample{Name: "capacity", Labels: map[string]string{"region": k.region, "workload": k.workload, "gateway": k.gateway}, Value: v})
+	}
+	for k, v := range inFlight {
+		samples = append(samples, sample{Name: "in_flight", Labels: map[string]string{"region": k.region, "workload": k.workload, "gateway": k.gateway}, Value: v})
+	}
+
+	type instKey struct{ region, instanceType, workload string }
+	counts := map[instKey]float64{}
+	spend := map[instKey]float64{}
+	for _, t := range b.instances {
+		k := instKey{t.Region, t.InstanceType, t.Workload}
+		counts[k]++
+		spend[k] += t.PricePerHour
+	}
+	for k, v := range counts {
+		labels := map[string]string{"region": k.region, "instance_type": k.instanceType, "workload": k.workload}
+		samples = append(samples, sample{Name: "instances", Labels: labels, Value: v})
+		samples = append(samples, sample{Name: "spend_per_hour", Labels: labels, Value: spend[k]})
+	}
+	b.mu.Unlock()
+
+	if len(samples) == 0 {
+		return
+	}
+	err := b.store.insertSamples(ctx, time.Now(), samples)
+	if err != nil {
+		log.Printf("[Error] brain: %v", err)
+	}
+}

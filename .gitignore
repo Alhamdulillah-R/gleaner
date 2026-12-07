@@ -15,6 +15,9 @@ coverage.*
 
 # Local workspace
 /tmp/
+*.db
+*.db-shm
+*.db-wal
 go.work
 go.work.sum
 .env

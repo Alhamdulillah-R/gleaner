@@ -6,8 +6,32 @@ Gleaner runs stateless services on spot instances across regions and machine typ
 It picks the cheapest placement that still meets your throughput and latency targets,
 drains workers when the cloud reclaims them, and launches replacements automatically.
 
-> **Status: design phase.** No release yet. This README describes the intended design;
-> the roadmap below tracks what exists.
+> **Status: pre-alpha.** The control plane (brain, gateway, agent) runs end to end with the
+> `local` driver. The request data plane and the `alicloud` driver are in progress. No
+> release yet.
+
+## Try it locally
+
+The `local` driver runs every "instance" as a child process on your machine and reclaims
+them at random, so you can watch launches, reclaims, drains and replacements without a
+cloud account. Run from the repository root:
+
+```sh
+go build -o bin/gleaner ./cmd/gleaner      # on Windows: -o bin/gleaner.exe
+go build -o bin/cpuhash ./examples/cpuhash # on Windows: -o bin/cpuhash.exe
+
+./bin/gleaner brain -config examples/local/brain.json
+./bin/gleaner gateway -config examples/local/gateway.json   # in a second terminal
+```
+
+The brain API is then at `http://127.0.0.1:17600/api/v1` with the admin token
+`local-dev-admin-token`:
+
+```sh
+curl -H "Authorization: Bearer local-dev-admin-token" http://127.0.0.1:17600/api/v1/overview
+```
+
+State is kept in `local-dev.db`. Delete it to start over.
 
 ## Why
 
@@ -164,25 +188,27 @@ which type in which region.
 
 ```go
 type Optimizer interface {
-    Plan(ctx context.Context, state ClusterState, demand Demand) (Plan, error)
+    Plan(ctx context.Context, state State, demands []Demand) (Plan, error)
 }
 ```
 
-Built in: `cost`, the formula in [Placement](#placement).
+Built in: `cost`, the formula in [Placement](#placement). When the target does not fit
+within the instance limits, it places as much as fits and marks the plan infeasible; it
+never scales a running service to zero because the full target is out of reach.
 
 ### Workload
 
-A workload is the service Gleaner keeps running: how to start it on a worker, how to tell
-that it is healthy, and how much concurrency one instance can take.
+A workload kind knows how to start the service on a worker. The agent gives it the cores
+left after reserving one for the system; the gateway health-checks the service over HTTP.
 
 ```go
 type Workload interface {
-    Spec() WorkloadSpec
-    Healthy(ctx context.Context, addr string) error
+    Start(ctx context.Context, spec Spec, cores int) (Running, error)
 }
 ```
 
-Built in: `container`, any OCI image with an HTTP health check.
+Built in: `container` (any OCI image already present on the worker, pinned to cores
+`1..N-1`) and `process` (a local command, for development with the `local` driver).
 
 An out-of-process gRPC protocol for third-party plugins is planned, so that a new cloud
 can be added without forking Gleaner.

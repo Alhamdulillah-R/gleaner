@@ -1,0 +1,737 @@
+package brain
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/cloud"
+	"github.com/Alhamdulillah-R/gleaner/optimizer"
+	"github.com/Alhamdulillah-R/gleaner/wire"
+	"github.com/Alhamdulillah-R/gleaner/workload"
+)
+
+type launchAction struct {
+	item         optimizer.Item
+	offering     cloud.Offering
+	gateway      string
+	spec         workload.Spec
+	imageID      string
+	imageVersion string
+	maxPrice     float64
+}
+
+type terminateAction struct {
+	id     string
+	driver string
+	reason string
+}
+
+type groupKey struct {
+	workload     string
+	replica      string
+	driver       string
+	region       string
+	instanceType string
+}
+
+/**
+ * reconcile 跑一轮对账: 刷新报价和实例, 算方案, 开关实例。
+ */
+func (b *Brain) reconcile(ctx context.Context) {
+	b.refreshOfferings(ctx)
+	b.syncProviders(ctx)
+
+	now := time.Now().UTC()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	spentToday, spendErr := b.spendTotal(ctx, dayStart, now)
+	if spendErr != nil {
+		log.Printf("[Error] brain: %v", spendErr)
+	}
+
+	launches, terminates := b.decide(spentToday, spendErr)
+	b.execute(ctx, launches, terminates)
+}
+
+func (b *Brain) refreshOfferings(ctx context.Context) {
+	b.mu.Lock()
+	var due []RegionSettings
+	for _, r := range b.settings.Regions {
+		key := optimizer.RegionKey(r.Driver, r.Region)
+		if r.Enabled && time.Since(b.offeringsAt[key]) >= 10*time.Minute {
+			due = append(due, r)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, r := range due {
+		key := optimizer.RegionKey(r.Driver, r.Region)
+		p, ok := b.providers[r.Driver]
+		if !ok {
+			continue
+		}
+
+		list, err := p.Offerings(ctx, r.Region)
+
+		b.mu.Lock()
+		if err != nil {
+			log.Printf("[Warning] brain: offerings of %s: %v", key, err)
+			b.raiseAlert(Alert{
+				ID:       "driver:offerings:" + key,
+				Severity: "warning",
+				Kind:     "driver_error",
+				Message:  fmt.Sprintf("Cannot read offerings of %s: %v", key, err),
+			})
+		} else {
+			b.offerings[key] = list
+			b.offeringsAt[key] = time.Now()
+			b.clearAlert("driver:offerings:" + key)
+		}
+		b.mu.Unlock()
+	}
+}
+
+/**
+ * syncProviders 用云厂商的实例列表校正内存状态。
+ */
+func (b *Brain) syncProviders(ctx context.Context) {
+	tags := map[string]string{"gleaner": b.cfg.Name}
+
+	for name, p := range b.providers {
+		live, err := p.List(ctx, tags)
+
+		b.mu.Lock()
+		if err != nil {
+			log.Printf("[Warning] brain: list instances of %s: %v", name, err)
+			b.raiseAlert(Alert{
+				ID:       "driver:list:" + name,
+				Severity: "warning",
+				Kind:     "driver_error",
+				Message:  fmt.Sprintf("Cannot list instances of %s: %v", name, err),
+			})
+			b.mu.Unlock()
+			continue
+		}
+		b.clearAlert("driver:list:" + name)
+
+		seen := map[string]bool{}
+		for _, ci := range live {
+			seen[ci.ID] = true
+
+			t, ok := b.instances[ci.ID]
+			if !ok {
+				b.adopt(ctx, name, ci)
+				continue
+			}
+			if t.State == StateLaunching && ci.State == cloud.StateRunning {
+				t.State = StateRegistering
+				t.PrivateIP = ci.PrivateIP
+				b.saveInstance(t)
+			}
+		}
+
+		for _, t := range b.instances {
+			if t.Driver != name || seen[t.ID] || t.terminating {
+				continue
+			}
+			// 云厂商的列表有延迟, 刚开的机器可能还没出现
+			if time.Since(t.LaunchedAt) < 2*time.Minute {
+				continue
+			}
+
+			reason := "lost"
+			if t.ReclaimNoticeAt != nil {
+				reason = "reclaimed"
+			}
+			b.markTerminated(t, reason)
+		}
+		b.mu.Unlock()
+	}
+}
+
+/**
+ * adopt 收编云上有、内存里没有的实例, 调用方要持有 mu。
+ */
+func (b *Brain) adopt(ctx context.Context, driver string, ci cloud.Instance) {
+	if ci.State == cloud.StateStopping {
+		return
+	}
+
+	prev, found, err := b.store.instance(ctx, ci.ID)
+	if err != nil {
+		log.Printf("[Error] brain: %v", err)
+		return
+	}
+	if found && prev.State == StateTerminated {
+		return
+	}
+
+	t := &tracked{
+		Instance: Instance{
+			ID:              ci.ID,
+			Driver:          driver,
+			Region:          ci.Region,
+			Zone:            ci.Zone,
+			InstanceType:    ci.InstanceType,
+			State:           StateRegistering,
+			Workload:        ci.Tags["gleaner-workload"],
+			Replica:         ci.Tags["gleaner-replica"],
+			WorkloadVersion: ci.Tags["gleaner-version"],
+			ImageVersion:    ci.Tags["gleaner-image"],
+			PrivateIP:       ci.PrivateIP,
+			LaunchedAt:      ci.LaunchedAt.UTC(),
+		},
+	}
+
+	off, ok := b.cheapestOffering(driver, ci.Region, ci.InstanceType)
+	if ok {
+		t.CPU = off.CPU
+		t.MemoryGiB = off.MemoryGiB
+		t.Arch = off.Arch
+		t.PricePerHour = off.PricePerHour
+		t.Currency = off.Currency
+	}
+
+	b.instances[t.ID] = t
+	b.saveInstance(t)
+	b.emit(Event{
+		Type:       "instance.launched",
+		Region:     t.Region,
+		Workload:   t.Workload,
+		InstanceID: t.ID,
+		Message:    fmt.Sprintf("Adopted instance %s found running in %s.", t.ID, optimizer.RegionKey(driver, t.Region)),
+		Data:       mustJSON(map[string]bool{"adopted": true}),
+	})
+}
+
+/**
+ * decide 算方案并决定这一轮要开、要关、要排空哪些实例。
+ */
+func (b *Brain) decide(spentToday float64, spendErr error) ([]launchAction, []terminateAction) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now().UTC()
+	s := b.settings
+	b.checkGateways(now)
+
+	opt, err := optimizer.Open(s.Placement.Optimizer)
+	if err != nil {
+		log.Printf("[Error] brain: %v", err)
+		return nil, nil
+	}
+
+	plan, err := opt.Plan(context.Background(), b.optimizerState(s), demands(s))
+	if err != nil {
+		log.Printf("[Error] brain: optimizer %s: %v", s.Placement.Optimizer, err)
+		return nil, nil
+	}
+	b.plan = plan
+	b.planAt = now
+
+	if plan.Feasible {
+		b.clearAlert("plan")
+	} else {
+		b.raiseAlert(Alert{
+			ID:       "plan",
+			Severity: "warning",
+			Kind:     "below_target",
+			Message:  "No feasible placement: " + plan.InfeasibleReason,
+		})
+	}
+
+	b.finishRollout()
+
+	if b.control.Paused {
+		return nil, nil
+	}
+
+	var launches []launchAction
+	var terminates []terminateAction
+	raised := map[string]bool{}
+
+	// 开机后迟迟没注册的直接释放
+	timeout := time.Duration(s.Budget.RegisterTimeoutMinutes) * time.Minute
+	for _, t := range b.instances {
+		if t.terminating || (t.State != StateLaunching && t.State != StateRegistering) {
+			continue
+		}
+		if now.Sub(t.LaunchedAt) <= timeout {
+			continue
+		}
+
+		t.terminating = true
+		terminates = append(terminates, terminateAction{id: t.ID, driver: t.Driver, reason: "register_timeout"})
+		b.emit(Event{
+			Type:       "instance.register_timeout",
+			Severity:   "warning",
+			Region:     t.Region,
+			Workload:   t.Workload,
+			InstanceID: t.ID,
+			Message:    fmt.Sprintf("Instance %s did not register within %d minutes.", t.ID, s.Budget.RegisterTimeoutMinutes),
+		})
+	}
+
+	perHour := 0.0
+	regionCount := map[string]int{}
+	active := map[groupKey][]*tracked{}
+	for _, t := range b.instances {
+		perHour += t.PricePerHour
+		regionCount[optimizer.RegionKey(t.Driver, t.Region)]++
+
+		if t.terminating || t.drainRequested || t.State == StateDraining {
+			continue
+		}
+		k := groupKey{t.Workload, t.Replica, t.Driver, t.Region, t.InstanceType}
+		active[k] = append(active[k], t)
+	}
+
+	tryLaunch := func(item optimizer.Item) {
+		rk := optimizer.RegionKey(item.Driver, item.Region)
+
+		if spendErr != nil {
+			return
+		}
+		if spentToday >= s.Budget.MaxPerDay {
+			raised["budget:day"] = true
+			b.raiseAlert(Alert{
+				ID:       "budget:day",
+				Severity: "critical",
+				Kind:     "budget_cap_hit",
+				Message:  fmt.Sprintf("Spent %.2f %s today, at the daily cap of %.2f. No new instances.", spentToday, s.Budget.Currency, s.Budget.MaxPerDay),
+			})
+			return
+		}
+
+		rs, ok := regionSettings(s, item.Driver, item.Region)
+		if !ok || !rs.Enabled || regionCount[rk] >= rs.MaxInstances {
+			return
+		}
+
+		off, ok := b.cheapestOffering(item.Driver, item.Region, item.InstanceType)
+		if !ok {
+			return
+		}
+		maxPrice := 0.0
+		if rs.MaxSpotPrice != nil {
+			if off.PricePerHour > *rs.MaxSpotPrice {
+				return
+			}
+			maxPrice = *rs.MaxSpotPrice
+		}
+
+		if perHour+off.PricePerHour > s.Budget.MaxPerHour {
+			raised["budget:hour"] = true
+			b.raiseAlert(Alert{
+				ID:       "budget:hour",
+				Severity: "critical",
+				Kind:     "budget_cap_hit",
+				Message:  fmt.Sprintf("Fleet costs %.4f %s per hour, one more %s would pass the hourly cap of %.4f.", perHour, s.Budget.Currency, item.InstanceType, s.Budget.MaxPerHour),
+			})
+			return
+		}
+
+		gw := b.onlineGateway(item.Driver, item.Region)
+		if gw == nil {
+			raised["nogw:"+rk] = true
+			b.raiseAlert(Alert{
+				ID:       "nogw:" + rk,
+				Severity: "warning",
+				Kind:     "below_target",
+				Message:  fmt.Sprintf("No gateway online in %s, cannot launch there.", rk),
+			})
+			return
+		}
+
+		w, ok := workloadSettings(s, item.Workload)
+		if !ok {
+			return
+		}
+		img, _ := imageSettings(s, item.Driver, item.Region)
+
+		launches = append(launches, launchAction{
+			item:         item,
+			offering:     off,
+			gateway:      gw.PrivateAddr,
+			spec:         workloadSpec(w),
+			imageID:      img.ImageID,
+			imageVersion: img.Version,
+			maxPrice:     maxPrice,
+		})
+		perHour += off.PricePerHour
+		regionCount[rk]++
+	}
+
+	wanted := map[groupKey]bool{}
+	satisfied := map[[2]string]bool{}
+	for _, item := range plan.Items {
+		k := groupKey{item.Workload, item.Replica, item.Driver, item.Region, item.InstanceType}
+		wanted[k] = true
+		wr := [2]string{item.Workload, item.Replica}
+		if _, seen := satisfied[wr]; !seen {
+			satisfied[wr] = true
+		}
+
+		var fresh, freshReady, outdated []*tracked
+		for _, t := range active[k] {
+			if !b.upToDate(s, t) {
+				outdated = append(outdated, t)
+				continue
+			}
+			fresh = append(fresh, t)
+			if t.State == StateReady {
+				freshReady = append(freshReady, t)
+			}
+		}
+		if len(freshReady) < item.Count {
+			satisfied[wr] = false
+		}
+
+		for range item.Count - len(fresh) {
+			tryLaunch(item)
+		}
+
+		// 多出来的先撤没 ready 的, 再撤最新 ready 的
+		if extra := len(fresh) - item.Count; extra > 0 {
+			slices.SortFunc(fresh, func(x, y *tracked) int {
+				return cmp.Or(
+					cmp.Compare(rank(x), rank(y)),
+					y.LaunchedAt.Compare(x.LaunchedAt),
+				)
+			})
+			for _, t := range fresh[:extra] {
+				b.retire(t, "scaled_down", &terminates)
+			}
+		}
+
+		// 新版 ready 够数了才撤旧版
+		if len(freshReady) >= item.Count {
+			for _, t := range outdated {
+				b.retire(t, "rollout", &terminates)
+			}
+		}
+	}
+
+	// 不在方案里的组: 服务不要了直接撤, 方案排不出来时保留, 新方案到位后再撤
+	for k, list := range active {
+		if wanted[k] {
+			continue
+		}
+
+		w, exists := workloadSettings(s, k.workload)
+		unwanted := !exists || w.TargetConcurrency == 0 || (k.replica == "B" && w.ReplicaBPeakShare == 0)
+		done, planned := satisfied[[2]string{k.workload, k.replica}]
+		if !unwanted && !(planned && done) {
+			continue
+		}
+
+		for _, t := range list {
+			b.retire(t, "scaled_down", &terminates)
+		}
+	}
+
+	for id := range b.alerts {
+		transient := id == "budget:day" || id == "budget:hour" || strings.HasPrefix(id, "nogw:")
+		if transient && !raised[id] {
+			b.clearAlert(id)
+		}
+	}
+	return launches, terminates
+}
+
+/**
+ * rank 决定撤实例的先后: 没 ready 的先撤。
+ */
+func rank(t *tracked) int {
+	if t.State == StateReady {
+		return 1
+	}
+	return 0
+}
+
+/**
+ * retire 撤掉一台: ready 的先排空, 其余直接释放, 调用方要持有 mu。
+ */
+func (b *Brain) retire(t *tracked, reason string, terminates *[]terminateAction) {
+	if t.State == StateReady && t.GatewayID != "" {
+		t.drainRequested = true
+		t.drainReason = reason
+		return
+	}
+	t.terminating = true
+	*terminates = append(*terminates, terminateAction{id: t.ID, driver: t.Driver, reason: reason})
+}
+
+/**
+ * execute 调云厂商执行这一轮的开关机。
+ */
+func (b *Brain) execute(ctx context.Context, launches []launchAction, terminates []terminateAction) {
+	for _, a := range terminates {
+		b.terminate(ctx, a)
+	}
+	for _, a := range launches {
+		b.launch(ctx, a)
+	}
+}
+
+func (b *Brain) terminate(ctx context.Context, a terminateAction) {
+	err := b.providers[a.driver].Terminate(ctx, []string{a.id})
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	t, ok := b.instances[a.id]
+	if err != nil {
+		log.Printf("[Error] brain: terminate %s: %v", a.id, err)
+		b.raiseAlert(Alert{
+			ID:         "driver:terminate:" + a.id,
+			Severity:   "critical",
+			Kind:       "driver_error",
+			Message:    fmt.Sprintf("Cannot release %s: %v", a.id, err),
+			InstanceID: a.id,
+		})
+		if ok {
+			t.terminating = false
+		}
+		return
+	}
+
+	b.clearAlert("driver:terminate:" + a.id)
+	if ok {
+		b.markTerminated(t, a.reason)
+	}
+}
+
+func (b *Brain) launch(ctx context.Context, a launchAction) {
+	userData, err := json.Marshal(wire.UserData{
+		Gateway:  a.gateway,
+		Token:    wire.NewToken(b.cfg.GatewaySecret),
+		Workload: a.spec,
+		Replica:  a.item.Replica,
+	})
+	if err != nil {
+		log.Printf("[Error] brain: encode user data: %v", err)
+		return
+	}
+
+	spec := cloud.LaunchSpec{
+		Region:          a.item.Region,
+		Zone:            a.offering.Zone,
+		InstanceType:    a.item.InstanceType,
+		Image:           a.imageID,
+		UserData:        string(userData),
+		MaxPricePerHour: a.maxPrice,
+		Tags: map[string]string{
+			"gleaner":          b.cfg.Name,
+			"gleaner-workload": a.item.Workload,
+			"gleaner-replica":  a.item.Replica,
+			"gleaner-version":  a.spec.Version,
+			"gleaner-image":    a.imageVersion,
+		},
+	}
+
+	ci, err := b.providers[a.item.Driver].Launch(ctx, spec)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	rk := optimizer.RegionKey(a.item.Driver, a.item.Region)
+	if err != nil {
+		log.Printf("[Error] brain: launch %s in %s: %v", a.item.InstanceType, rk, err)
+		b.raiseAlert(Alert{
+			ID:       "driver:launch:" + rk,
+			Severity: "warning",
+			Kind:     "driver_error",
+			Message:  fmt.Sprintf("Cannot launch %s in %s: %v", a.item.InstanceType, rk, err),
+		})
+		b.emit(Event{
+			Type:     "instance.launch_failed",
+			Severity: "warning",
+			Region:   a.item.Region,
+			Workload: a.item.Workload,
+			Message:  fmt.Sprintf("Launching %s in %s failed: %v", a.item.InstanceType, rk, err),
+			Data:     mustJSON(map[string]string{"instance_type": a.item.InstanceType, "error": err.Error()}),
+		})
+		return
+	}
+	b.clearAlert("driver:launch:" + rk)
+
+	launchedAt := ci.LaunchedAt.UTC()
+	if launchedAt.IsZero() {
+		launchedAt = time.Now().UTC()
+	}
+
+	state := StateLaunching
+	if ci.State == cloud.StateRunning {
+		state = StateRegistering
+	}
+
+	t := &tracked{
+		Instance: Instance{
+			ID:              ci.ID,
+			Driver:          a.item.Driver,
+			Region:          a.item.Region,
+			Zone:            ci.Zone,
+			InstanceType:    a.item.InstanceType,
+			CPU:             a.offering.CPU,
+			MemoryGiB:       a.offering.MemoryGiB,
+			Arch:            a.offering.Arch,
+			State:           state,
+			PricePerHour:    a.offering.PricePerHour,
+			Currency:        a.offering.Currency,
+			Workload:        a.item.Workload,
+			Replica:         a.item.Replica,
+			WorkloadVersion: a.spec.Version,
+			ImageVersion:    a.imageVersion,
+			PrivateIP:       ci.PrivateIP,
+			LaunchedAt:      launchedAt,
+		},
+	}
+	b.instances[t.ID] = t
+	b.saveInstance(t)
+	b.emit(Event{
+		Type:       "instance.launched",
+		Region:     t.Region,
+		Workload:   t.Workload,
+		InstanceID: t.ID,
+		Message:    fmt.Sprintf("Launched %s %s in %s for %s replica %s.", t.InstanceType, t.ID, t.Zone, t.Workload, t.Replica),
+		Data: mustJSON(map[string]any{
+			"instance_type":  t.InstanceType,
+			"zone":           t.Zone,
+			"price_per_hour": t.PricePerHour,
+			"replica":        t.Replica,
+		}),
+	})
+}
+
+/**
+ * checkGateways 把超过 30 秒没心跳的 gateway 记成失联, 调用方要持有 mu。
+ */
+func (b *Brain) checkGateways(now time.Time) {
+	for _, gw := range b.gateways {
+		if gw.Status != "online" || now.Sub(gw.lastHeartbeat) <= 30*time.Second {
+			continue
+		}
+
+		gw.Status = "lost"
+		b.raiseAlert(Alert{
+			ID:        "gateway:" + gw.ID,
+			Severity:  "critical",
+			Kind:      "gateway_lost",
+			Message:   fmt.Sprintf("Gateway %s in %s stopped sending heartbeats.", gw.ID, gw.Region),
+			GatewayID: gw.ID,
+		})
+		b.emit(Event{
+			Type:      "gateway.lost",
+			Severity:  "critical",
+			Region:    gw.Region,
+			GatewayID: gw.ID,
+			Message:   fmt.Sprintf("Gateway %s in %s stopped sending heartbeats.", gw.ID, gw.Region),
+		})
+	}
+}
+
+/**
+ * finishRollout 在没有旧版实例后结束版本切换, 调用方要持有 mu。
+ */
+func (b *Brain) finishRollout() {
+	if !b.rollout {
+		return
+	}
+	for _, t := range b.instances {
+		if !b.upToDate(b.settings, t) {
+			return
+		}
+	}
+
+	b.rollout = false
+	b.emit(Event{
+		Type:    "rollout.completed",
+		Message: "Every instance runs the current version.",
+	})
+}
+
+func (b *Brain) upToDate(s Settings, t *tracked) bool {
+	w, ok := workloadSettings(s, t.Workload)
+	if !ok {
+		return false
+	}
+	img, _ := imageSettings(s, t.Driver, t.Region)
+	return t.WorkloadVersion == w.Version && t.ImageVersion == img.Version
+}
+
+/**
+ * onlineGateway 找某个地域在线的 gateway, 调用方要持有 mu。
+ */
+func (b *Brain) onlineGateway(driver, region string) *gatewayState {
+	for _, gw := range b.gateways {
+		if gw.Status == "online" && gw.Driver == driver && gw.Region == region {
+			return gw
+		}
+	}
+	return nil
+}
+
+/**
+ * cheapestOffering 找某个机型在地域里最便宜的可用区报价, 调用方要持有 mu。
+ */
+func (b *Brain) cheapestOffering(driver, region, instanceType string) (cloud.Offering, bool) {
+	var best cloud.Offering
+	found := false
+	for _, off := range b.offerings[optimizer.RegionKey(driver, region)] {
+		if off.InstanceType != instanceType {
+			continue
+		}
+		if !found || off.PricePerHour < best.PricePerHour {
+			best = off
+			found = true
+		}
+	}
+	return best, found
+}
+
+func demands(s Settings) []optimizer.Demand {
+	var list []optimizer.Demand
+	for _, w := range s.Workloads {
+		list = append(list, optimizer.Demand{
+			Workload:           w.Name,
+			TargetConcurrency:  w.TargetConcurrency,
+			ConcurrencyPerCore: w.ConcurrencyPerCore,
+			SLAP95:             time.Duration(w.SLAP95Ms) * time.Millisecond,
+			ReplicaBShare:      w.ReplicaBPeakShare,
+		})
+	}
+	return list
+}
+
+func regionSettings(s Settings, driver, region string) (RegionSettings, bool) {
+	for _, r := range s.Regions {
+		if r.Driver == driver && r.Region == region {
+			return r, true
+		}
+	}
+	return RegionSettings{}, false
+}
+
+func workloadSettings(s Settings, name string) (WorkloadSettings, bool) {
+	for _, w := range s.Workloads {
+		if w.Name == name {
+			return w, true
+		}
+	}
+	return WorkloadSettings{}, false
+}
+
+func imageSettings(s Settings, driver, region string) (ImageSettings, bool) {
+	for _, img := range s.Images {
+		if img.Driver == driver && img.Region == region {
+			return img, true
+		}
+	}
+	return ImageSettings{}, false
+}
