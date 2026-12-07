@@ -779,6 +779,10 @@ func (b *Brain) pickRedeploy(s Settings, name string, group []*tracked, now time
 		if t.State != StateReady || t.Revision == rev {
 			continue
 		}
+		// 没报过版本的是原地重新部署之前的 agent, 收不到新的部署, 等它跟着新镜像换掉
+		if t.Revision == "" {
+			continue
+		}
 
 		t.redeployTo = rev
 		t.redeployAt = now
