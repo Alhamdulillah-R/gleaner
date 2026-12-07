@@ -14,7 +14,7 @@
     "local": {
       "command": ["./bin/gleaner", "agent", "-driver", "local"],
       "price_per_hour": 0.0936,
-      "notice_seconds": 30,
+      "notice_seconds": 300,
       "reclaim_per_hour": 6
     }
   },

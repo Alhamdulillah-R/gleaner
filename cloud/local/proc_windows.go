@@ -9,7 +9,38 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+// kernel32 的 MEMORYSTATUSEX
+type memoryStatusEx struct {
+	length               uint32
+	memoryLoad           uint32
+	totalPhys            uint64
+	availPhys            uint64
+	totalPageFile        uint64
+	availPageFile        uint64
+	totalVirtual         uint64
+	availVirtual         uint64
+	availExtendedVirtual uint64
+}
+
+/**
+ * memoryGiB 读本机总内存。
+ */
+func memoryGiB() (float64, error) {
+	status := memoryStatusEx{}
+	status.length = uint32(unsafe.Sizeof(status))
+
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx")
+	ok, _, err := proc.Call(uintptr(unsafe.Pointer(&status)))
+	if ok == 0 {
+		return 0, fmt.Errorf("local: GlobalMemoryStatusEx: %w", err)
+	}
+	return float64(status.totalPhys) / (1 << 30), nil
+}
 
 func prepare(cmd *exec.Cmd) {}
 

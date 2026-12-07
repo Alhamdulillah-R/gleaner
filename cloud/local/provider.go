@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -134,11 +135,17 @@ func (p *Provider) Offerings(ctx context.Context, region string) ([]cloud.Offeri
 		return nil, fmt.Errorf("local: unknown region %q, only \"local\" exists", region)
 	}
 
+	memory, err := memoryGiB()
+	if err != nil {
+		return nil, err
+	}
+
 	offering := cloud.Offering{
 		Region:       "local",
 		Zone:         "local",
 		InstanceType: "process",
 		CPU:          runtime.NumCPU(),
+		MemoryGiB:    math.Round(memory*10) / 10,
 		Arch:         runtime.GOARCH,
 		PricePerHour: p.cfg.PricePerHour,
 		Currency:     "CNY",
