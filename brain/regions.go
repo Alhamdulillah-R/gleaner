@@ -159,6 +159,14 @@ func (b *Brain) imageRecipe(s SettingsBody, driver string) (version string, scri
 }
 
 /**
+ * recipeOf 取镜像版本里的配方部分, 版本是 "<配方>-<构建时间>"。
+ */
+func recipeOf(version string) string {
+	recipe, _, _ := strings.Cut(version, "-")
+	return recipe
+}
+
+/**
  * provisionRegions 给还没准备好的 managed 地域各起一个后台任务。
  */
 func (b *Brain) provisionRegions(ctx context.Context) {
@@ -199,7 +207,7 @@ func (b *Brain) regionReady(r RegionSettings, j *regionJob) bool {
 	}
 
 	img, ok := imageSettings(b.settings, r.Driver, r.Region)
-	if !ok || img.Version != recipe {
+	if !ok || recipeOf(img.Version) != recipe {
 		if j.failedRecipe == recipe && time.Since(j.failedAt) < 30*time.Minute {
 			return true
 		}
@@ -304,15 +312,17 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 	}
 
 	imageID := img.ImageID
-	if !haveImage || img.Version != recipe || force {
+	if !haveImage || recipeOf(img.Version) != recipe || force {
 		setStage("Building the image.")
 		started := time.Now()
+		// 每次构建的版本都不同, 手动重做也会换代, 旧镜像按版本就能判断有没有人在用
+		version := recipe + "-" + started.UTC().Format("20060102150405")
 		b.mu.Lock()
 		b.emit(Event{
 			Type:    "image.build_started",
 			Region:  r.Region,
-			Message: fmt.Sprintf("Building image %s for %s.", recipe, rk),
-			Data:    mustJSON(map[string]string{"version": recipe}),
+			Message: fmt.Sprintf("Building image %s for %s.", version, rk),
+			Data:    mustJSON(map[string]string{"version": version}),
 		})
 		b.mu.Unlock()
 
@@ -323,14 +333,14 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 				Type:    "image.build_progress",
 				Region:  r.Region,
 				Message: stage,
-				Data:    mustJSON(map[string]string{"version": recipe}),
+				Data:    mustJSON(map[string]string{"version": version}),
 			})
 			b.mu.Unlock()
 		}
 
 		built, err := builder.BuildImage(ctx, cloud.ImageBuildSpec{
 			Region: r.Region,
-			Name:   fmt.Sprintf("gleaner-%s-%s", recipe, time.Now().UTC().Format("20060102-150405")),
+			Name:   "gleaner-" + version,
 			Setup:  script,
 			Tags:   map[string]string{"gleaner-image": b.cfg.Name},
 		}, progress)
@@ -347,16 +357,16 @@ func (b *Brain) provisionRegion(ctx context.Context, r RegionSettings) {
 		b.mu.Lock()
 		j.forceImage = false
 		j.failedRecipe = ""
-		err = b.store.saveBuiltImage(ctx, ImageSettings{Driver: r.Driver, Region: r.Region, ImageID: built, Version: recipe})
+		err = b.store.saveBuiltImage(ctx, ImageSettings{Driver: r.Driver, Region: r.Region, ImageID: built, Version: version})
 		if err == nil {
-			err = b.installImage(ctx, r.Driver, r.Region, built, recipe)
+			err = b.installImage(ctx, r.Driver, r.Region, built, version)
 		}
 		if err == nil {
 			b.emit(Event{
 				Type:    "image.built",
 				Region:  r.Region,
-				Message: fmt.Sprintf("Image %s (%s) for %s is ready after %s.", built, recipe, rk, time.Since(started).Round(time.Second)),
-				Data:    mustJSON(map[string]string{"image_id": built, "version": recipe}),
+				Message: fmt.Sprintf("Image %s (%s) for %s is ready after %s.", built, version, rk, time.Since(started).Round(time.Second)),
+				Data:    mustJSON(map[string]string{"image_id": built, "version": version}),
 			})
 		}
 		b.mu.Unlock()
@@ -783,7 +793,7 @@ func (b *Brain) regionViews() []RegionStatus {
 			v.Image = &RegionImage{ImageID: img.ImageID, Version: img.Version}
 			if r.Gateway.Mode == "managed" {
 				recipe, _, err := b.imageRecipe(b.settings.SettingsBody, r.Driver)
-				v.Image.Current = err == nil && recipe == img.Version
+				v.Image.Current = err == nil && recipe == recipeOf(img.Version)
 			} else {
 				v.Image.Current = true
 			}

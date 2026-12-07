@@ -167,6 +167,17 @@ Changing a workload's `setup` or the brain's binary builds new images and rolls 
 workers over. Images the brain built are deleted once nothing runs on them. Disabling the
 region releases its gateway after the last worker is gone.
 
+Measured on Alibaba Cloud, enabling `ap-northeast-1` with no VPC, image or gateway there,
+brain in `ap-southeast-1`:
+
+| Step | Time |
+| --- | --- |
+| Network: VPC, 5 vswitches, security group | 10 s |
+| Image: builder launch, setup, snapshot | 2 min 7 s |
+| Gateway: launch to enrolled and online | 33 s |
+| First worker: launch to taking work | 21 s |
+| **Settings saved to first worker taking work** | **3 min 32 s** |
+
 Regions with `"mode": "external"` work as before: you provide the network, the image and
 the gateway.
 

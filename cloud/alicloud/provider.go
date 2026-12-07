@@ -233,12 +233,11 @@ func (p *Provider) Regions(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("alicloud: DescribeRegions: %w", err)
 	}
 
-	var regions []string
+	// 返回的就是账号能用的地域, 响应里不带 Status
+	regions := []string{}
 	if resp.Body.Regions != nil {
 		for _, r := range resp.Body.Regions.Region {
-			if dara.StringValue(r.Status) == "available" {
-				regions = append(regions, dara.StringValue(r.RegionId))
-			}
+			regions = append(regions, dara.StringValue(r.RegionId))
 		}
 	}
 	slices.Sort(regions)
