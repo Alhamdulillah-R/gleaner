@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -39,6 +42,8 @@ func main() {
 		err = runGateway(ctx, os.Args[2:])
 	case "agent":
 		err = runAgent(ctx, os.Args[2:])
+	case "standalone":
+		err = runStandalone(ctx, os.Args[2:])
 	case "cert":
 		err = runCert(os.Args[2:])
 	default:
@@ -56,8 +61,95 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   gleaner brain   -config brain.json
   gleaner gateway -config gateway.json
+  gleaner standalone -config standalone.json   (brain and gateway in one process)
   gleaner agent   -driver <cloud driver>
   gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key`)
+}
+
+/**
+ * runStandalone 在一个进程里跑 brain 和本地域的 gateway, 给单地域部署用。
+ */
+func runStandalone(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("standalone", flag.ExitOnError)
+	configPath := fs.String("config", "standalone.json", "standalone config file")
+	err := fs.Parse(args)
+	if err != nil {
+		return err
+	}
+
+	raw, err := os.ReadFile(*configPath)
+	if err != nil {
+		return fmt.Errorf("standalone: read config: %w", err)
+	}
+
+	var cfg struct {
+		Brain   brain.Config   `json:"brain"`
+		Gateway gateway.Config `json:"gateway"`
+	}
+	err = json.Unmarshal(raw, &cfg)
+	if err != nil {
+		return fmt.Errorf("standalone: parse config %s: %w", *configPath, err)
+	}
+
+	err = cfg.Brain.Validate()
+	if err != nil {
+		return err
+	}
+
+	// gateway 连 brain 的地址、密钥和证书指纹都从 brain 的配置推出来
+	gw := cfg.Gateway
+	if gw.Brain != "" || gw.Secret != "" || gw.BrainCertSHA256 != "" {
+		return errors.New("standalone: leave gateway.brain, gateway.secret and gateway.brain_cert_sha256 empty, they come from the brain section")
+	}
+
+	host, port, err := net.SplitHostPort(cfg.Brain.Listen)
+	if err != nil {
+		return fmt.Errorf("standalone: brain.listen %q: %w", cfg.Brain.Listen, err)
+	}
+	ip := net.ParseIP(host)
+	if host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+
+	gw.Brain = "http://" + net.JoinHostPort(host, port)
+	gw.Secret = cfg.Brain.GatewaySecret
+	if cfg.Brain.TLS != nil {
+		gw.Brain = "https://" + net.JoinHostPort(host, port)
+		gw.BrainCertSHA256, err = certs.FileFingerprint(cfg.Brain.TLS.CertFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = gw.Validate()
+	if err != nil {
+		return err
+	}
+
+	b, err := brain.New(ctx, &cfg.Brain)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	brainErr := make(chan error, 1)
+	gatewayErr := make(chan error, 1)
+	go func() { brainErr <- b.Run(ctx) }()
+	go func() { gatewayErr <- gateway.New(&gw).Run(ctx) }()
+
+	// 任何一边退出就停掉另一边
+	var first, second error
+	select {
+	case first = <-brainErr:
+		cancel()
+		second = <-gatewayErr
+	case first = <-gatewayErr:
+		cancel()
+		second = <-brainErr
+	}
+	return errors.Join(first, second)
 }
 
 /**

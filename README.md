@@ -98,6 +98,40 @@ flowchart TB
 | `gleaner agent` | Every spot instance | Watches for reclaim notices, registers with the regional gateway, reports health, runs the service container |
 | `gleaner` CLI | Your machine | Inspects state, runs benchmarks, previews placement plans |
 
+### Deployment
+
+**One region.** Run the brain and the gateway in one process on an always-on instance in
+the same VPC as the workers:
+
+```sh
+gleaner standalone -config standalone.json
+```
+
+`standalone.json` has a `brain` section (the same fields as `brain.json`) and a `gateway`
+section without `brain`, `secret` and `brain_cert_sha256`; the embedded gateway reaches
+the brain over loopback. See [`examples/local/standalone.json`](examples/local/standalone.json).
+
+**Several regions.** Run one brain anywhere with a public address, and one gateway in each
+region that has workers. Gateways connect out to the brain, so only the brain needs an
+open port. Serve the brain over TLS. Without a domain, generate a self-signed certificate
+and pin it in every gateway:
+
+```sh
+gleaner cert -hosts 203.0.113.10 -cert brain.crt -key brain.key
+# prints brain_cert_sha256: <fingerprint>
+```
+
+```jsonc
+// brain.json
+"tls": { "cert_file": "brain.crt", "key_file": "brain.key" }
+// gateway.json
+"brain": "https://203.0.113.10:17600",
+"brain_cert_sha256": "<fingerprint>"
+```
+
+Browsers do not trust a self-signed certificate; open the brain URL once and accept it
+before pointing the console at it.
+
 ### Design rules
 
 1. **The control plane is not on the data path.** Requests go client → gateway → worker.

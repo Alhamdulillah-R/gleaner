@@ -54,16 +54,27 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("gateway: parse config %s: %w", path, err)
 	}
 
-	if cfg.ID == "" || cfg.Driver == "" || cfg.Region == "" || cfg.Brain == "" || cfg.PrivateListen == "" || cfg.PrivateAddr == "" || cfg.PublicAddr == "" {
-		return nil, fmt.Errorf("gateway: config %s needs id, driver, region, brain, private_listen, private_addr and public_addr", path)
-	}
-	if len(cfg.Secret) < 16 {
-		return nil, fmt.Errorf("gateway: config %s needs a secret of at least 16 characters", path)
-	}
-	if cfg.BrainCertSHA256 != "" && !strings.HasPrefix(cfg.Brain, "https://") {
-		return nil, fmt.Errorf("gateway: config %s pins a brain certificate but brain %s is not https", path, cfg.Brain)
+	err = cfg.Validate()
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s)", err, path)
 	}
 	return &cfg, nil
+}
+
+/**
+ * Validate 检查必填项。
+ */
+func (cfg *Config) Validate() error {
+	if cfg.ID == "" || cfg.Driver == "" || cfg.Region == "" || cfg.Brain == "" || cfg.PrivateListen == "" || cfg.PrivateAddr == "" || cfg.PublicAddr == "" {
+		return errors.New("gateway: config needs id, driver, region, brain, private_listen, private_addr and public_addr")
+	}
+	if len(cfg.Secret) < 16 {
+		return errors.New("gateway: config needs a secret of at least 16 characters")
+	}
+	if cfg.BrainCertSHA256 != "" && !strings.HasPrefix(cfg.Brain, "https://") {
+		return fmt.Errorf("gateway: config pins a brain certificate but brain %s is not https", cfg.Brain)
+	}
+	return nil
 }
 
 type worker struct {

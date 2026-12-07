@@ -49,6 +49,17 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("brain: parse config %s: %w", path, err)
 	}
 
+	err = cfg.Validate()
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s)", err, path)
+	}
+	return &cfg, nil
+}
+
+/**
+ * Validate 检查必填项。
+ */
+func (cfg *Config) Validate() error {
 	var missing []error
 	if cfg.Name == "" {
 		missing = append(missing, errors.New("name"))
@@ -72,7 +83,7 @@ func LoadConfig(path string) (*Config, error) {
 		missing = append(missing, errors.New("drivers"))
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("brain: config %s is missing: %w", path, errors.Join(missing...))
+		return fmt.Errorf("brain: config is missing: %w", errors.Join(missing...))
 	}
-	return &cfg, nil
+	return nil
 }

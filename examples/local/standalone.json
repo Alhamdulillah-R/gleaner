@@ -1,0 +1,76 @@
+{
+  "brain": {
+    "name": "local-dev",
+    "listen": "127.0.0.1:17600",
+    "admin_token": "local-dev-admin-token",
+    "gateway_secret": "local-dev-gateway-secret",
+    "cors_origins": [
+      "http://localhost:5173",
+      "http://127.0.0.1:5173",
+      "http://localhost:4173",
+      "http://127.0.0.1:4173"
+    ],
+    "database": "local-dev.db",
+    "drivers": {
+      "local": {
+        "command": ["./bin/gleaner", "agent", "-driver", "local"],
+        "price_per_hour": 0.0936,
+        "notice_seconds": 300,
+        "reclaim_per_hour": 6
+      }
+    },
+    "settings": {
+      "regions": [
+        {
+          "driver": "local",
+          "region": "local",
+          "enabled": true,
+          "preference_weight": 1,
+          "max_instances": 4,
+          "instance_types": [],
+          "max_spot_price": null
+        }
+      ],
+      "budget": {
+        "currency": "CNY",
+        "max_per_hour": 1,
+        "max_per_day": 10,
+        "register_timeout_minutes": 2
+      },
+      "placement": {
+        "optimizer": "cost",
+        "stability_weight": 1,
+        "benchmark_minutes": 10
+      },
+      "workloads": [
+        {
+          "name": "cpuhash",
+          "kind": "process",
+          "command": ["./bin/cpuhash"],
+          "version": "1",
+          "port": 0,
+          "health_check": {
+            "path": "/healthz",
+            "interval_seconds": 2
+          },
+          "concurrency_per_core": 1,
+          "target_concurrency": 4,
+          "sla_p95_ms": 2000,
+          "replica_b_peak_share": 0
+        }
+      ],
+      "images": [],
+      "gateway": {
+        "relay_cache_allowlist": []
+      }
+    }
+  },
+  "gateway": {
+    "id": "local-gw",
+    "driver": "local",
+    "region": "local",
+    "private_listen": "127.0.0.1:17610",
+    "private_addr": "127.0.0.1:17610",
+    "public_addr": "127.0.0.1:17620"
+  }
+}
