@@ -179,7 +179,7 @@ type picked struct {
 }
 
 /**
- * acquire 给请求挑 worker: 有 affinity 的回到原来那台, 新的挑负载最低的空 slot, 都满时等到 ctx 结束。
+ * acquire 给请求挑 worker: 有 affinity 的回到原来那台, 新的挑空 slot 最多的那台, 都满时等到 ctx 结束。
  * 这台一台 ready 的 worker 都没有、canRelay 且同地域别的 gateway 有这个服务的 ready worker 时返回 errRelay。
  * 返回的 done 必须调用, 记下这次请求并放掉占用。
  */
@@ -254,7 +254,8 @@ func (g *Gateway) acquire(ctx context.Context, workload, affinity string, canRel
 }
 
 /**
- * freeWorker 找有空 slot 且占用比例最低的 ready worker, 同时返回这个服务 ready 的总 slot 数, 调用方要持有 mu。
+ * freeWorker 找空 slot 最多的 ready worker, 同时返回这个服务 ready 的总 slot 数, 调用方要持有 mu。
+ * 按空槽数不按占用比例: 空闲时先派给大机器, 槽少的小机器 (核也少, 一轮更慢) 只在大机器快满时才接活。
  */
 func (g *Gateway) freeWorker(workload string) (*worker, int) {
 	var best *worker
@@ -265,11 +266,16 @@ func (g *Gateway) freeWorker(workload string) (*worker, int) {
 		}
 		total += wk.report.Capacity
 
-		used := wk.sessions + wk.loose
-		if used >= wk.report.Capacity {
+		free := wk.report.Capacity - wk.sessions - wk.loose
+		if free <= 0 {
 			continue
 		}
-		if best == nil || used*best.report.Capacity < (best.sessions+best.loose)*wk.report.Capacity {
+		// 空槽多的是大机器或闲机器, 一样多时按实例 ID, 免得 map 顺序让结果随机
+		bestFree := 0
+		if best != nil {
+			bestFree = best.report.Capacity - best.sessions - best.loose
+		}
+		if best == nil || free > bestFree || (free == bestFree && wk.report.InstanceID < best.report.InstanceID) {
 			best = wk
 		}
 	}
