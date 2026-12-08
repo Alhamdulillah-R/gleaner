@@ -90,6 +90,10 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 			reasons = append(reasons, fmt.Sprintf("no room for %s in two regions", d.Workload))
 			continue
 		}
+		if !ok && d.RegionCap() > 0 {
+			reasons = append(reasons, fmt.Sprintf("no room for two instances of %s with at most %d slots per region", d.Workload, d.RegionCap()))
+			continue
+		}
 		if !ok {
 			reasons = append(reasons, fmt.Sprintf("no room for two instances of %s", d.Workload))
 			continue
@@ -97,7 +101,9 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 		for _, m := range sp.mixes {
 			plan.Items = append(plan.Items, items(d, m)...)
 		}
-		if sp.slots < d.TargetConcurrency {
+		if sp.slots < d.TargetConcurrency && d.RegionCap() > 0 {
+			reasons = append(reasons, fmt.Sprintf("only room for %d of %d concurrency of %s with at most %d slots per region", sp.slots, d.TargetConcurrency, d.Workload, d.RegionCap()))
+		} else if sp.slots < d.TargetConcurrency {
 			reasons = append(reasons, fmt.Sprintf("only room for %d of %d concurrency of %s", sp.slots, d.TargetConcurrency, d.Workload))
 		}
 	}
@@ -117,7 +123,7 @@ func (Cost) Plan(ctx context.Context, state optimizer.State, demands []optimizer
 }
 
 /**
- * place 把 d 的目标并发分到各地域, 总有效成本最低, 合计至少两台 (d.SpreadRegions 时至少两个地域), 每个地域不超过剩下的名额;
+ * place 把 d 的目标并发分到各地域, 总有效成本最低, 合计至少两台 (d.SpreadRegions 时至少两个地域), 每个地域不超过剩下的名额和 d.RegionCap();
  * 哪种分法都凑不够时, 取能放下最多并发里最便宜的。连两台 (两个地域) 都开不出来时 ok 为 false。
  */
 func place(
@@ -150,7 +156,7 @@ func place(
 				parts = append(parts, part{c: c, slots: slots})
 			}
 		}
-		curve := regionCurve(cheapestPerSlots(parts, instanceCost), instanceCost, need, room)
+		curve := regionCurve(cheapestPerSlots(parts, instanceCost), instanceCost, need, room, d.RegionCap())
 
 		next := make([][3][3]*spread, need+1)
 		copy(next, best)
@@ -203,11 +209,15 @@ func place(
 
 /**
  * regionCurve 算一个地域放下至少 k 个并发 (k = 1..need) 的最便宜开法: [0] 不限台数, [1] 至少两台, 没有开法的为 nil。
+ * limit 大于 0 时槽位合计超过它的开法不要。
  */
-func regionCurve(parts []part, instanceCost map[string]float64, need, room int) [][2]*mix {
+func regionCurve(parts []part, instanceCost map[string]float64, need, room, limit int) [][2]*mix {
 	// 先按刚好盖住的并发数 (封顶 need) 记最便宜的, 再从大往小取后缀最小值
 	exact := make([][2]*mix, need+1)
 	consider := func(m mix) {
+		if limit > 0 && m.slots > limit {
+			return
+		}
 		s := min(need, m.slots)
 		for i, enough := range []bool{true, m.instances >= 2} {
 			if enough && (exact[s][i] == nil || better(m, *exact[s][i])) {

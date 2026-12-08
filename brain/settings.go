@@ -115,6 +115,12 @@ func validateSettings(s SettingsBody, drivers []string) error {
 		if w.SpreadRegions && enabled < 2 {
 			bad("%s.spread_regions needs at least two enabled regions, %d are enabled", p, enabled)
 		}
+		if w.RegionBalance < 0 || w.RegionBalance > 1 {
+			bad("%s.region_balance must be between 0 and 1", p)
+		}
+		if w.RegionBalance > 0 && enabled < 2 {
+			bad("%s.region_balance needs at least two enabled regions, %d are enabled", p, enabled)
+		}
 		if !namePattern.MatchString(w.Name) {
 			bad("%s.name %q must match %s", p, w.Name, namePattern)
 		}

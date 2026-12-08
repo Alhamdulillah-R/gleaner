@@ -180,7 +180,7 @@ type picked struct {
 
 /**
  * acquire 给请求挑 worker: 有 affinity 的回到原来那台, 新的挑负载最低的空 slot, 都满时等到 ctx 结束。
- * 这台一台 ready 的 worker 都没有、canRelay 且同地域有别的 gateway 时返回 errRelay。
+ * 这台一台 ready 的 worker 都没有、canRelay 且同地域别的 gateway 有这个服务的 ready worker 时返回 errRelay。
  * 返回的 done 必须调用, 记下这次请求并放掉占用。
  */
 func (g *Gateway) acquire(ctx context.Context, workload, affinity string, canRelay bool) (picked, func(ms float64, failed bool, in, out int64), error) {
@@ -217,7 +217,7 @@ func (g *Gateway) acquire(ctx context.Context, workload, affinity string, canRel
 
 		wk, total := g.freeWorker(workload)
 		// 换 gateway 时旧的这台 worker 走光了, 客户端还连着它, 请求经内网转给新的
-		if wk == nil && total == 0 && canRelay && len(g.peers) > 0 {
+		if wk == nil && total == 0 && canRelay && len(g.servingPeers(workload)) > 0 {
 			g.mu.Unlock()
 			return picked{}, nil, errRelay
 		}

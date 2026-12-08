@@ -587,6 +587,10 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "cpu_per_slot and memory_gib_per_slot must be above 0, slots at least 1 and max_instances at least 2")
 		return
 	}
+	if req.RegionBalance < 0 || req.RegionBalance > 1 {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "region_balance must be between 0 and 1")
+		return
+	}
 	if req.Machines != nil {
 		err := errors.Join(validateMachines(*req.Machines)...)
 		if err != nil {
@@ -693,6 +697,7 @@ func (b *Brain) handleSizing(w http.ResponseWriter, r *http.Request) {
 
 	spread := demand
 	spread.SpreadRegions = req.SpreadRegions
+	spread.RegionBalance = req.RegionBalance
 	plan, err := opt.Plan(r.Context(), combined, []optimizer.Demand{spread})
 	if err != nil {
 		writeInternal(w, err)

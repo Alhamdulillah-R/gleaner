@@ -3,6 +3,7 @@ package brain
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"time"
@@ -144,15 +145,27 @@ func (b *Brain) heartbeat(hb wire.GatewayHeartbeat) (wire.HeartbeatResponse, []t
 }
 
 /**
- * gatewayPeers 列出同地域别的在线、没在换下的 gateway 的内网数据面, 换 gateway 时旧的靠它把请求转给新的, 调用方要持有 mu。
+ * gatewayPeers 列出同地域别的在线 gateway 的内网数据面和各自有 ready worker 的服务, 调用方要持有 mu。
+ * 换 gateway 时两边都靠它: 旧的 worker 走光后转给新的, 换回来时新的也能转给还在撤的那台。
  */
 func (b *Brain) gatewayPeers(self *gatewayState) []wire.GatewayPeer {
+	ready := map[string]map[string]bool{}
+	for _, t := range b.instances {
+		if t.State != StateReady || t.GatewayID == "" {
+			continue
+		}
+		if ready[t.GatewayID] == nil {
+			ready[t.GatewayID] = map[string]bool{}
+		}
+		ready[t.GatewayID][t.Workload] = true
+	}
+
 	var peers []wire.GatewayPeer
 	for _, gw := range b.gateways {
 		if gw.ID == self.ID || gw.Driver != self.Driver || gw.Region != self.Region {
 			continue
 		}
-		if gw.Status != "online" || b.draining[gw.ID] || gw.CertSHA256 == "" {
+		if gw.Status != "online" || gw.CertSHA256 == "" {
 			continue
 		}
 		// 数据面监听所有网卡, 内网 IP 加公网端口就能连上
@@ -161,7 +174,8 @@ func (b *Brain) gatewayPeers(self *gatewayState) []wire.GatewayPeer {
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		peers = append(peers, wire.GatewayPeer{ID: gw.ID, Addr: net.JoinHostPort(host, port), CertSHA256: gw.CertSHA256})
+		workloads := slices.Sorted(maps.Keys(ready[gw.ID]))
+		peers = append(peers, wire.GatewayPeer{ID: gw.ID, Addr: net.JoinHostPort(host, port), CertSHA256: gw.CertSHA256, Workloads: workloads})
 	}
 	slices.SortFunc(peers, func(x, y wire.GatewayPeer) int {
 		return cmp.Compare(x.ID, y.ID)

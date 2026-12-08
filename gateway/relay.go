@@ -41,12 +41,14 @@ type peerConn struct {
 
 /**
  * setPeers 换上 brain 给的同地域 gateway 列表, 关掉不再需要的连接, 调用方要持有 mu。
+ * 地址和证书没变的沿用原来的连接, 只换它有 ready worker 的服务。
  */
 func (g *Gateway) setPeers(peers []wire.GatewayPeer) {
 	next := map[string]*peerConn{}
 	for _, p := range peers {
 		old, ok := g.peers[p.ID]
-		if ok && old.peer == p {
+		if ok && old.peer.Addr == p.Addr && old.peer.CertSHA256 == p.CertSHA256 {
+			old.peer = p
 			next[p.ID] = old
 			continue
 		}
@@ -69,6 +71,8 @@ func (g *Gateway) setPeers(peers []wire.GatewayPeer) {
 		}
 	}
 	g.peers = next
+	// 等 worker 的请求重新看一眼, 别的 gateway 可能刚有了能转的 worker
+	g.wake()
 }
 
 /**
@@ -106,20 +110,30 @@ func relayed(ctx context.Context) bool {
 }
 
 /**
- * pickPeer 挑一台转发的 gateway: 有 affinity 的按它哈希, 同一个 affinity 总落到同一台; 没有就随机。
+ * servingPeers 按 ID 排好列出有这个服务 ready worker 的 peer, 调用方要持有 mu。
  */
-func (g *Gateway) pickPeer(affinity string) *peerConn {
+func (g *Gateway) servingPeers(workload string) []string {
+	var ids []string
+	for id, p := range g.peers {
+		if slices.Contains(p.peer.Workloads, workload) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+/**
+ * pickPeer 在有这个服务 ready worker 的 gateway 里挑一台转发: 有 affinity 的按它哈希, 同一个 affinity 总落到同一台; 没有就随机。
+ */
+func (g *Gateway) pickPeer(workload, affinity string) *peerConn {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if len(g.peers) == 0 {
+	ids := g.servingPeers(workload)
+	if len(ids) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(g.peers))
-	for id := range g.peers {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
 
 	i := rand.IntN(len(ids))
 	if affinity != "" {
@@ -146,7 +160,7 @@ func (g *Gateway) outgoing(ctx context.Context) context.Context {
  * relayCall 把请求转给同地域另一台 gateway, 流量也记在这台的统计里, 它同样占这台的带宽。
  */
 func (g *Gateway) relayCall(ctx context.Context, req *gleanerv1.CallRequest) (*gleanerv1.CallResponse, error) {
-	p := g.pickPeer(req.Affinity)
+	p := g.pickPeer(req.Workload, req.Affinity)
 	if p == nil {
 		return nil, status.Errorf(codes.Unavailable, "no ready worker for workload %s", req.Workload)
 	}
@@ -181,7 +195,7 @@ func (g *Gateway) relayCall(ctx context.Context, req *gleanerv1.CallRequest) (*g
  * relayRelease 把 affinity 的释放转给转发 Call 时挑的那台。
  */
 func (g *Gateway) relayRelease(ctx context.Context, req *gleanerv1.ReleaseRequest) (*gleanerv1.ReleaseResponse, error) {
-	p := g.pickPeer(req.Affinity)
+	p := g.pickPeer(req.Workload, req.Affinity)
 	if p == nil {
 		return &gleanerv1.ReleaseResponse{}, nil
 	}

@@ -351,6 +351,8 @@ type GatewayPeer struct {
 	// 数据面的内网地址 host:port
 	Addr       string `json:"addr"`
 	CertSHA256 string `json:"cert_sha256"`
+	// 那台有 ready worker 的服务, 只有这些服务的请求转给它
+	Workloads []string `json:"workloads,omitempty"`
 }
 
 /**

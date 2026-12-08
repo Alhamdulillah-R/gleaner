@@ -47,6 +47,22 @@ type Demand struct {
 	SLAP95            time.Duration
 	// 至少分到两个地域, 一个地域整个出问题时服务还在
 	SpreadRegions bool
+	// 0 到 1, 一个地域最多放 TargetConcurrency × (1 - RegionBalance/2) 个槽位: 0 不限, 1 每个地域最多一半
+	RegionBalance float64
+}
+
+/**
+ * RegionCap 是一个地域最多能放的槽位数, 不限时返回 0。
+ */
+func (d Demand) RegionCap() int {
+	if d.RegionBalance <= 0 {
+		return 0
+	}
+	limit := int(math.Ceil(float64(d.TargetConcurrency)*(1-d.RegionBalance/2) - 1e-9))
+	if limit >= d.TargetConcurrency {
+		return 0
+	}
+	return limit
 }
 
 /**

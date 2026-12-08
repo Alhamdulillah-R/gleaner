@@ -992,6 +992,7 @@ func demands(s Settings) []optimizer.Demand {
 			ReservedMemoryGiB: s.Placement.ReservedMemoryGiB,
 			SLAP95:            time.Duration(w.SLAP95Ms) * time.Millisecond,
 			SpreadRegions:     w.SpreadRegions,
+			RegionBalance:     w.RegionBalance,
 		})
 	}
 	return list

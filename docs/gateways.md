@@ -83,8 +83,9 @@ machine without dropping traffic:
 
 `POST /api/v1/gateways/{id}/resume` stops a replacement; workers that already moved stay.
 With several online gateways in a region, new workers go to the one with the fewest, and
-any gateway with no ready worker for a workload relays to the others. A relayed request is
-never relayed again.
+any gateway with no ready worker for a workload relays to one that has some, a gateway
+being drained included. This covers clients that switch to the new gateway early, and
+resuming after a finished replacement. A relayed request is never relayed again.
 
 A gateway started from a config file can be drained the same way. Removing it is refused
 while it is still online; stop its service first.

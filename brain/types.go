@@ -458,6 +458,8 @@ type WorkloadSettings struct {
 	SLAP95Ms          int `json:"sla_p95_ms"`
 	// 机器至少分到两个地域, 至少要启用两个地域才能打开
 	SpreadRegions bool `json:"spread_regions"`
+	// 0 到 1, 一个地域最多放 target_concurrency × (1 - region_balance/2) 个槽位: 0 只看成本, 1 每个地域最多一半
+	RegionBalance float64 `json:"region_balance"`
 }
 
 type HealthCheck struct {
@@ -639,6 +641,8 @@ type SizingRequest struct {
 	Machines *MachinePolicy `json:"machines"`
 	// combined 至少分到两个地域
 	SpreadRegions bool `json:"spread_regions"`
+	// combined 里一个地域最多放的比例, 同 WorkloadSettings.region_balance
+	RegionBalance float64 `json:"region_balance"`
 }
 
 type Sizing struct {
