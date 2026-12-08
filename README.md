@@ -100,6 +100,9 @@ flowchart TB
 
 ### Deployment
 
+New to it? [docs/deploy.md](docs/deploy.md) walks through Alibaba Cloud step by step, from
+the RAM user and its policy to the first request, with a check after every step.
+
 **One region.** Run the brain and the gateway in one process on an always-on instance in
 the same VPC as the workers:
 
@@ -157,7 +160,7 @@ The brain then, in the background:
 3. launches spot workers as usual, once the region has an online gateway.
 
 `GET /api/v1/regions` and the `region.*` and `image.*` events show progress. Images the
-brain built are deleted once nothing runs on them.
+brain built are deleted, with their snapshots, once nothing runs on them.
 
 **Gateways are yours.** The brain never buys a gateway. Launch the machine yourself, with
 whatever size, billing and bandwidth plan you want, in one of the region's vswitches and

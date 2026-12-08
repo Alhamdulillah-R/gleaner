@@ -1,0 +1,44 @@
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ecs:DescribeRegions",
+        "ecs:DescribeZones",
+        "ecs:DescribeAvailableResource",
+        "ecs:DescribeInstanceTypes",
+        "ecs:DescribeSpotPriceHistory",
+        "ecs:DescribeSpotAdvice",
+        "ecs:DescribeImages",
+        "ecs:DescribeImageFromFamily",
+        "ecs:DescribeInstances",
+        "ecs:DescribeSecurityGroups",
+        "ecs:DescribeSecurityGroupAttribute",
+        "ecs:DescribeCloudAssistantStatus",
+        "ecs:DescribeInvocationResults",
+        "ecs:RunInstances",
+        "ecs:DeleteInstances",
+        "ecs:CreateImage",
+        "ecs:DeleteImage",
+        "ecs:DeleteSnapshot",
+        "ecs:CreateSecurityGroup",
+        "ecs:AuthorizeSecurityGroup",
+        "ecs:RunCommand",
+        "ecs:TagResources"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "vpc:DescribeVpcs",
+        "vpc:DescribeVSwitches",
+        "vpc:CreateVpc",
+        "vpc:CreateVSwitch",
+        "vpc:TagResources"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

@@ -191,12 +191,35 @@ func (p *Provider) BuildImage(ctx context.Context, spec cloud.ImageBuildSpec, pr
 }
 
 /**
- * DeleteImage 删掉一个自定义镜像。
+ * DeleteImage 删掉一个自定义镜像和它的快照: 云上删镜像不会删快照, 留着按容量一直计费。
  */
 func (p *Provider) DeleteImage(ctx context.Context, region, imageID string) error {
 	client, err := p.ecs(region)
 	if err != nil {
 		return err
+	}
+
+	// 镜像删了就查不到它的快照了, 先记下来
+	resp, err := client.DescribeImagesWithContext(ctx, &ecs.DescribeImagesRequest{
+		RegionId: dara.String(region),
+		ImageId:  dara.String(imageID),
+		Status:   dara.String("Creating,Available,CreateFailed,UnAvailable"),
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return fmt.Errorf("alicloud: DescribeImages %s: %w", imageID, err)
+	}
+	var snapshots []string
+	if resp.Body.Images != nil {
+		for _, img := range resp.Body.Images.Image {
+			if img.DiskDeviceMappings == nil {
+				continue
+			}
+			for _, disk := range img.DiskDeviceMappings.DiskDeviceMapping {
+				if dara.StringValue(disk.SnapshotId) != "" {
+					snapshots = append(snapshots, dara.StringValue(disk.SnapshotId))
+				}
+			}
+		}
 	}
 
 	_, err = client.DeleteImageWithContext(ctx, &ecs.DeleteImageRequest{
@@ -205,6 +228,20 @@ func (p *Provider) DeleteImage(ctx context.Context, region, imageID string) erro
 	}, &dara.RuntimeOptions{})
 	if err != nil && errorCode(err) != "InvalidImageId.NotFound" {
 		return fmt.Errorf("alicloud: DeleteImage %s: %w", imageID, err)
+	}
+
+	for _, id := range snapshots {
+		// 镜像刚删时快照可能还标着被它用, 等一会儿再删
+		var last error
+		err = poll(ctx, 5*time.Second, 2*time.Minute, func() (bool, error) {
+			_, last = client.DeleteSnapshotWithContext(ctx, &ecs.DeleteSnapshotRequest{
+				SnapshotId: dara.String(id),
+			}, &dara.RuntimeOptions{})
+			return last == nil || errorCode(last) == "InvalidSnapshotId.NotFound", nil
+		})
+		if err != nil {
+			return fmt.Errorf("alicloud: DeleteSnapshot %s of image %s: %w (last error: %v)", id, imageID, err, last)
+		}
 	}
 	return nil
 }
