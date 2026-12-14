@@ -18,6 +18,7 @@ type quoteInput struct {
 	MemoryGiB    float64 `json:"memory_gib,omitempty" jsonschema:"minimum memory in GiB"`
 	Arch         string  `json:"arch,omitempty" jsonschema:"amd64 (default) or arm64"`
 	InstanceType string  `json:"instance_type,omitempty" jsonschema:"exact instance type, e.g. ecs.c7.2xlarge"`
+	Zone         string  `json:"zone,omitempty" jsonschema:"zone id, e.g. ap-northeast-1c; use it to avoid a zone whose spot capacity keeps getting reclaimed"`
 	Volume       bool    `json:"volume,omitempty" jsonschema:"only offerings that can attach a persistent volume"`
 }
 
@@ -27,6 +28,7 @@ type newSlotInput struct {
 	MemoryGiB    float64 `json:"memory_gib,omitempty" jsonschema:"minimum memory in GiB"`
 	Arch         string  `json:"arch,omitempty" jsonschema:"amd64 (default) or arm64"`
 	InstanceType string  `json:"instance_type,omitempty" jsonschema:"exact instance type, e.g. ecs.c7.2xlarge"`
+	Zone         string  `json:"zone,omitempty" jsonschema:"zone id, e.g. ap-northeast-1c; use it to avoid a zone whose spot capacity keeps getting reclaimed"`
 	TTLMinutes   int     `json:"ttl_minutes,omitempty" jsonschema:"minutes until the slot is released automatically, at least 60, default from config"`
 	Volume       string  `json:"volume,omitempty" jsonschema:"persistent volume name mounted at /work; created if missing, restored if hibernated"`
 	VolumeGiB    int     `json:"volume_gib,omitempty" jsonschema:"size of the volume when it has to be created, at least 20"`
@@ -36,6 +38,11 @@ type newSlotInput struct {
 
 type nameInput struct {
 	Name string `json:"name" jsonschema:"slot or volume name"`
+}
+
+type moveInput struct {
+	Name   string `json:"name" jsonschema:"volume name"`
+	Region string `json:"region" jsonschema:"destination region id"`
 }
 
 type extendInput struct {
@@ -151,6 +158,7 @@ func (s *Service) addTools(server *mcp.Server) {
 			MemoryGiB:    in.MemoryGiB,
 			Arch:         in.Arch,
 			InstanceType: in.InstanceType,
+			Zone:         in.Zone,
 			Volume:       in.Volume,
 		})
 		return nil, quotesOutput{Quotes: quotes}, err
@@ -169,6 +177,7 @@ func (s *Service) addTools(server *mcp.Server) {
 				MemoryGiB:    in.MemoryGiB,
 				Arch:         in.Arch,
 				InstanceType: in.InstanceType,
+				Zone:         in.Zone,
 			},
 			TTLMinutes: in.TTLMinutes,
 			Volume:     in.Volume,
@@ -220,6 +229,15 @@ func (s *Service) addTools(server *mcp.Server) {
 		Description: "Start hibernating an idle volume now instead of waiting: snapshot it, then delete the disk once the snapshot is done.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in nameInput) (*mcp.CallToolResult, VolumeView, error) {
 		volume, err := s.Hibernate(ctx, in.Name)
+		return nil, volume, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "move_volume",
+		Description: "Copy a hibernated volume's snapshot to another enabled region, e.g. to build in a cheaper region with more spot capacity. " +
+			"Runs in the background (state moving, minutes for a few GB); afterwards new_slot with that region restores it there.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in moveInput) (*mcp.CallToolResult, VolumeView, error) {
+		volume, err := s.MoveVolume(ctx, in.Name, in.Region)
 		return nil, volume, err
 	})
 

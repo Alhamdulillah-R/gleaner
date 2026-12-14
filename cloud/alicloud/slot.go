@@ -596,6 +596,66 @@ func (p *Provider) DeleteSnapshot(ctx context.Context, region, snapshotID string
 }
 
 /**
+ * CopySnapshot 把快照复制到另一个地域, 返回目标地域里的新快照 ID。
+ */
+func (p *Provider) CopySnapshot(ctx context.Context, region, snapshotID, destRegion, name string, tags map[string]string) (string, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return "", err
+	}
+
+	req := &ecs.CopySnapshotRequest{
+		RegionId:                dara.String(region),
+		SnapshotId:              dara.String(snapshotID),
+		DestinationRegionId:     dara.String(destRegion),
+		DestinationSnapshotName: dara.String(name),
+		// 接口要求必填
+		DestinationSnapshotDescription: dara.String("copied from " + region + " " + snapshotID),
+		ClientToken:                    dara.String(rand.Text()),
+	}
+	for _, k := range slices.Sorted(maps.Keys(tags)) {
+		req.Tag = append(req.Tag, &ecs.CopySnapshotRequestTag{
+			Key:   dara.String(k),
+			Value: dara.String(tags[k]),
+		})
+	}
+
+	resp, err := client.CopySnapshotWithContext(ctx, req, &dara.RuntimeOptions{})
+	if err != nil {
+		return "", fmt.Errorf("alicloud: CopySnapshot %s to %s: %w", snapshotID, destRegion, err)
+	}
+	return dara.StringValue(resp.Body.SnapshotId), nil
+}
+
+/**
+ * TagSnapshot 给快照加 tag, 同名的覆盖。
+ */
+func (p *Provider) TagSnapshot(ctx context.Context, region, snapshotID string, tags map[string]string) error {
+	client, err := p.ecs(region)
+	if err != nil {
+		return err
+	}
+
+	req := &ecs.TagResourcesRequest{
+		RegionId:     dara.String(region),
+		ResourceType: dara.String("snapshot"),
+		ResourceId:   dara.StringSlice([]string{snapshotID}),
+	}
+	for _, k := range slices.Sorted(maps.Keys(tags)) {
+		req.Tag = append(req.Tag, &ecs.TagResourcesRequestTag{
+			Key:   dara.String(k),
+			Value: dara.String(tags[k]),
+		})
+	}
+
+	_, err = client.TagResourcesWithContext(ctx, req, &dara.RuntimeOptions{})
+	if err != nil {
+		return fmt.Errorf("alicloud: TagResources %s: %w", snapshotID, err)
+	}
+	return nil
+}
+
+/**
  * ListSnapshots 列出地域里带这些 tag 的快照。
  */
 func (p *Provider) ListSnapshots(ctx context.Context, region string, tags map[string]string) ([]Snapshot, error) {

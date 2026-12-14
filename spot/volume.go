@@ -19,11 +19,12 @@ import (
 type VolumeView struct {
 	Name   string `json:"name"`
 	Region string `json:"region"`
-	// attached 挂在 slot 上, idle 闲置的云盘, hibernating 正在转快照, hibernated 只剩快照
-	State   string `json:"state"`
-	Zone    string `json:"zone,omitempty"`
-	SizeGiB int    `json:"size_gib"`
-	DiskID  string `json:"disk_id,omitempty"`
+	// attached 挂在 slot 上, idle 闲置的云盘, hibernating 正在转快照, hibernated 只剩快照, moving 快照正在复制到 moving_to
+	State    string `json:"state"`
+	MovingTo string `json:"moving_to,omitempty"`
+	Zone     string `json:"zone,omitempty"`
+	SizeGiB  int    `json:"size_gib"`
+	DiskID   string `json:"disk_id,omitempty"`
 	// 当前挂着它的 slot 实例
 	InstanceID string `json:"instance_id,omitempty"`
 	SnapshotID string `json:"snapshot_id,omitempty"`
@@ -39,6 +40,9 @@ type volume struct {
 	region    string
 	disks     []alicloud.Disk
 	snapshots []alicloud.Snapshot
+	// 正在复制到 movingTo 地域的快照, 做完以后才算这个地域的
+	moving   *alicloud.Snapshot
+	movingTo string
 }
 
 func (s *Service) volumeLock(name string) *sync.Mutex {
@@ -96,6 +100,27 @@ func (s *Service) volumes(ctx context.Context) (map[string]*volume, error) {
 		}
 	}
 
+	// 复制中的快照另记, 源地域的快照还在, 不能算成两个地域都有
+	for _, region := range s.cfg.Regions {
+		snaps, err := s.cloud.ListSnapshots(ctx, region, map[string]string{kindTag: "volume-move"})
+		if err != nil {
+			return nil, err
+		}
+		for _, snap := range snaps {
+			name := snap.Tags[volumeTag]
+			v, ok := vols[name]
+			if !ok {
+				v = &volume{name: name, region: region}
+				vols[name] = v
+			}
+			if v.moving != nil {
+				return nil, fmt.Errorf("volume %s is moving to both %s and %s", name, v.movingTo, region)
+			}
+			v.moving = &snap
+			v.movingTo = region
+		}
+	}
+
 	for _, v := range vols {
 		if len(v.disks) > 1 {
 			return nil, fmt.Errorf("volume %s has %d disks, expected at most one", v.name, len(v.disks))
@@ -124,6 +149,15 @@ func (v *volume) latestSnapshot() (alicloud.Snapshot, bool) {
  */
 func (s *Service) view(v *volume) VolumeView {
 	view := VolumeView{Name: v.name, Region: v.region}
+
+	if v.moving != nil {
+		view.State = "moving"
+		view.MovingTo = v.movingTo
+		view.SnapshotID = v.moving.ID
+		view.SizeGiB = v.moving.SourceGiB
+		view.Progress = v.moving.Progress
+		return view
+	}
 
 	if len(v.disks) == 0 {
 		snap, _ := v.latestSnapshot()
@@ -192,6 +226,9 @@ func (s *Service) prepareVolume(ctx context.Context, name string, req CreateRequ
 	qr.Volume = true
 
 	v, exists := vols[req.Volume]
+	if exists && v.moving != nil {
+		return Quote{}, "", fmt.Errorf("volume %s is still moving to %s (%d%%)", req.Volume, v.movingTo, v.moving.Progress)
+	}
 	if exists && v.region != req.Region {
 		return Quote{}, "", fmt.Errorf("volume %s lives in %s, not %s", req.Volume, v.region, req.Region)
 	}
@@ -203,6 +240,9 @@ func (s *Service) prepareVolume(ctx context.Context, name string, req CreateRequ
 			return Quote{}, "", fmt.Errorf("volume %s is %s on instance %s; drop that slot first", req.Volume, disk.Status, disk.InstanceID)
 		}
 
+		if req.Zone != "" && req.Zone != disk.Zone {
+			return Quote{}, "", fmt.Errorf("volume %s is a disk in %s; hibernate it to launch in %s", req.Volume, disk.Zone, req.Zone)
+		}
 		qr.Zone = disk.Zone
 		quotes, err := s.Quote(ctx, qr)
 		if err != nil {
@@ -296,6 +336,9 @@ func (s *Service) DeleteVolume(ctx context.Context, name string) error {
 	for _, snap := range v.snapshots {
 		errs = append(errs, s.cloud.DeleteSnapshot(ctx, v.region, snap.ID))
 	}
+	if v.moving != nil {
+		errs = append(errs, s.cloud.DeleteSnapshot(ctx, v.movingTo, v.moving.ID))
+	}
 	err = errors.Join(errs...)
 	if err != nil {
 		return err
@@ -338,7 +381,7 @@ func (s *Service) Hibernate(ctx context.Context, name string) (VolumeView, error
 }
 
 /**
- * RunHibernator 每 10 分钟检查一遍, 把闲置太久的持久盘转成快照。
+ * RunHibernator 每 2 分钟检查一遍, 把闲置太久的持久盘转成快照, 收尾做完的跨地域复制。
  */
 func (s *Service) RunHibernator(ctx context.Context) {
 	for {
@@ -351,6 +394,9 @@ func (s *Service) RunHibernator(ctx context.Context) {
 			lock := s.volumeLock(name)
 			lock.Lock()
 			err = s.stepHibernate(ctx, vols[name], false)
+			if err == nil {
+				err = s.stepMove(ctx, vols[name])
+			}
 			lock.Unlock()
 			if err != nil {
 				log.Printf("[Error] hibernator: volume %s: %v", name, err)
@@ -360,7 +406,7 @@ func (s *Service) RunHibernator(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(10 * time.Minute):
+		case <-time.After(2 * time.Minute):
 		}
 	}
 }
@@ -439,5 +485,91 @@ func (s *Service) stepHibernate(ctx context.Context, v *volume, force bool) erro
 		}
 	}
 	log.Printf("[Info] volume %s: hibernated into snapshot %s, disk %s deleted", v.name, current.ID, disk.ID)
+	return nil
+}
+
+/**
+ * MoveVolume 把冬眠的持久盘的快照复制到另一个地域, 复制完由后台改归属并删掉源地域的快照。
+ */
+func (s *Service) MoveVolume(ctx context.Context, name, region string) (VolumeView, error) {
+	region, err := s.region(region)
+	if err != nil {
+		return VolumeView{}, err
+	}
+
+	lock := s.volumeLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+
+	vols, err := s.volumes(ctx)
+	if err != nil {
+		return VolumeView{}, err
+	}
+	v, ok := vols[name]
+	if !ok {
+		return VolumeView{}, fmt.Errorf("volume %s not found", name)
+	}
+	if v.moving != nil {
+		return VolumeView{}, fmt.Errorf("volume %s is already moving to %s", name, v.movingTo)
+	}
+	if v.region == region {
+		return VolumeView{}, fmt.Errorf("volume %s is already in %s", name, region)
+	}
+	if len(v.disks) > 0 {
+		return VolumeView{}, fmt.Errorf("volume %s is still a disk; hibernate it first", name)
+	}
+	snap, ok := v.latestSnapshot()
+	if !ok {
+		return VolumeView{}, fmt.Errorf("volume %s has no finished snapshot", name)
+	}
+
+	id, err := s.cloud.CopySnapshot(ctx, v.region, snap.ID, region, name, map[string]string{kindTag: "volume-move", volumeTag: name})
+	if err != nil {
+		return VolumeView{}, err
+	}
+	log.Printf("[Info] volume %s: moving %s from %s to %s as %s", name, snap.ID, v.region, region, id)
+
+	view := VolumeView{
+		Name:       name,
+		Region:     v.region,
+		State:      "moving",
+		MovingTo:   region,
+		SnapshotID: id,
+		SizeGiB:    snap.SourceGiB,
+	}
+	return view, nil
+}
+
+/**
+ * stepMove 收尾跨地域复制: 复制完就删源地域的快照, 再把新快照改成这个地域的持久盘。
+ */
+func (s *Service) stepMove(ctx context.Context, v *volume) error {
+	if v.moving == nil {
+		return nil
+	}
+
+	switch v.moving.Status {
+	case "progressing":
+		return nil
+	case "failed":
+		log.Printf("[Warning] volume %s: copy %s to %s failed, deleting it", v.name, v.moving.ID, v.movingTo)
+		return s.cloud.DeleteSnapshot(ctx, v.movingTo, v.moving.ID)
+	}
+
+	// 先删源再改 tag, 中途失败下一轮还认得出这是复制完没收尾的
+	if v.region != v.movingTo {
+		for _, snap := range v.snapshots {
+			err := s.cloud.DeleteSnapshot(ctx, v.region, snap.ID)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	err := s.cloud.TagSnapshot(ctx, v.movingTo, v.moving.ID, map[string]string{kindTag: "volume"})
+	if err != nil {
+		return err
+	}
+	log.Printf("[Info] volume %s: moved to %s as snapshot %s", v.name, v.movingTo, v.moving.ID)
 	return nil
 }
