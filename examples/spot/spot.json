@@ -1,0 +1,33 @@
+{
+  "listen": "0.0.0.0:17670",
+  "token": "<at least 16 random characters>",
+  "alicloud": {
+    "access_key_id": "<RAM user AccessKey ID>",
+    "access_key_secret": "<RAM user AccessKey secret>",
+    "spot_duration_hours": 0,
+    "system_disk": {
+      "categories": [
+        "cloud_essd_entry",
+        "cloud_auto",
+        "cloud_essd"
+      ],
+      "size_gib": 40
+    },
+    "base_image_family": "acs:ubuntu_24_04_x64",
+    "builder_instance_type": "ecs.c7.2xlarge"
+  },
+  "regions": [
+    "ap-northeast-1"
+  ],
+  "image_family": "acs:ubuntu_24_04_x64",
+  "authorized_keys": [
+    "ssh-ed25519 AAAA... claudius"
+  ],
+  "bandwidth_mbps": 100,
+  "max_slots": 5,
+  "max_spend_per_hour": 5,
+  "default_ttl_minutes": 120,
+  "max_ttl_minutes": 1440,
+  "volume_category": "cloud_essd_entry",
+  "hibernate_after_hours": 72
+}

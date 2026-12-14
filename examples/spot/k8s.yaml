@@ -1,0 +1,60 @@
+# gleaner spot on a k8s cluster: one replica (volume locks are in-process), config from a Secret.
+# kubectl -n gleaner create secret generic gleaner-spot --from-file=spot.json
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gleaner
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gleaner-spot
+  namespace: gleaner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gleaner-spot
+  template:
+    metadata:
+      labels:
+        app: gleaner-spot
+    spec:
+      containers:
+        - name: spot
+          image: REGISTRY/mignon/gleaner@sha256:DIGEST
+          args: ["spot", "-config", "/etc/gleaner/spot.json"]
+          ports:
+            - containerPort: 17670
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 17670
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gleaner
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: gleaner-spot
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gleaner-spot
+  namespace: gleaner
+spec:
+  selector:
+    app: gleaner-spot
+  ports:
+    - port: 17670
+      targetPort: 17670

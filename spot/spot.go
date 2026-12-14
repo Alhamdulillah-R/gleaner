@@ -1,0 +1,716 @@
+package spot
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/cloud"
+	"github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
+)
+
+// ==========================================================================
+// slot 实例、持久盘和快照都带 kindTag, 值分别是 slot / volume
+const kindTag = "gleaner-spot"
+const slotTag = "gleaner-slot"
+const volumeTag = "gleaner-volume"
+const priceTag = "gleaner-price"
+const ownerTag = "gleaner-owner"
+
+// slot 的 sshd 同时听 22 和 443, claudius Pod 出口会断目标端口 22
+const sshPort = 443
+
+// ==========================================================================
+
+/**
+ * Service 给调用方开、续、删临时 spot 机器, 管它们的持久盘。
+ */
+type Service struct {
+	cfg   *Config
+	cloud *alicloud.Provider
+
+	// 检查上限和开机要串行, 不然两个并发请求会一起越过上限
+	launchMu sync.Mutex
+
+	mu          sync.Mutex
+	catalogs    map[string]cachedCatalog
+	prices      map[string]cachedPrices
+	images      map[string]cachedImage
+	volumeLocks map[string]*sync.Mutex
+}
+
+type cachedCatalog struct {
+	offerings []cloud.Offering
+	at        time.Time
+}
+
+type cachedPrices struct {
+	prices []cloud.SpotPrice
+	at     time.Time
+}
+
+type cachedImage struct {
+	id string
+	at time.Time
+}
+
+/**
+ * QuoteRequest 是要找的机器规格, 零值字段不做限制。
+ */
+type QuoteRequest struct {
+	Region       string
+	CPU          int
+	MemoryGiB    float64
+	Arch         string
+	InstanceType string
+	Zone         string
+	// 要挂持久盘, 只要支持 volume_category 的机型
+	Volume bool
+}
+
+/**
+ * Quote 是一种机型在一个可用区的当前 spot 报价。
+ */
+type Quote struct {
+	Region           string   `json:"region"`
+	Zone             string   `json:"zone"`
+	InstanceType     string   `json:"instance_type"`
+	CPU              int      `json:"cpu"`
+	MemoryGiB        float64  `json:"memory_gib"`
+	Arch             string   `json:"arch"`
+	FamilyLevel      string   `json:"family_level"`
+	PricePerHour     float64  `json:"price_per_hour"`
+	Currency         string   `json:"currency"`
+	InterruptionRate *float64 `json:"interruption_rate,omitempty"`
+}
+
+/**
+ * CreateRequest 是开一台 slot 的参数。
+ */
+type CreateRequest struct {
+	QuoteRequest
+	TTLMinutes int
+	// 持久盘名, 空表示不挂
+	Volume string
+	// 持久盘还不存在时新建的大小
+	VolumeGiB int
+	// 除配置里的 authorized_keys 外再放进去的公钥
+	SSHKeys []string
+	// 谁开的, 只记在 tag 上
+	Owner string
+}
+
+/**
+ * SlotView 是返回给调用方的一台 slot。
+ */
+type SlotView struct {
+	Name         string    `json:"name"`
+	ID           string    `json:"id"`
+	Region       string    `json:"region"`
+	Zone         string    `json:"zone"`
+	InstanceType string    `json:"instance_type"`
+	CPU          int       `json:"cpu"`
+	MemoryGiB    float64   `json:"memory_gib"`
+	Status       string    `json:"status"`
+	PublicIP     string    `json:"public_ip"`
+	PrivateIP    string    `json:"private_ip"`
+	SSHPort      int       `json:"ssh_port"`
+	SSHUser      string    `json:"ssh_user"`
+	PricePerHour float64   `json:"price_per_hour"`
+	CreatedAt    time.Time `json:"created_at"`
+	ReleaseAt    time.Time `json:"release_at"`
+	// 云厂商已发出回收通知, 几分钟内会被收走
+	Reclaiming bool   `json:"reclaiming"`
+	Volume     string `json:"volume,omitempty"`
+	Owner      string `json:"owner,omitempty"`
+}
+
+/**
+ * New 建好 alicloud provider, 给每个地域的安全组放开 ssh 端口。
+ */
+func New(ctx context.Context, cfg *Config) (*Service, error) {
+	provider, err := alicloud.New(cfg.Alicloud)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, region := range cfg.Regions {
+		_, err = provider.EnsureNetwork(ctx, region, []int{22, sshPort})
+		if err != nil {
+			return nil, fmt.Errorf("spot: network of %s: %w", region, err)
+		}
+	}
+
+	s := &Service{
+		cfg:         cfg,
+		cloud:       provider,
+		catalogs:    map[string]cachedCatalog{},
+		prices:      map[string]cachedPrices{},
+		images:      map[string]cachedImage{},
+		volumeLocks: map[string]*sync.Mutex{},
+	}
+	return s, nil
+}
+
+/**
+ * region 校验地域, 空串换成默认地域。
+ */
+func (s *Service) region(region string) (string, error) {
+	if region == "" {
+		return s.cfg.Regions[0], nil
+	}
+	if !slices.Contains(s.cfg.Regions, region) {
+		return "", fmt.Errorf("region %s is not enabled, enabled: %v", region, s.cfg.Regions)
+	}
+	return region, nil
+}
+
+/**
+ * Quote 按规格找最便宜的几个机型和可用区, 只查价不开机。
+ */
+func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) {
+	region, err := s.region(req.Region)
+	if err != nil {
+		return nil, err
+	}
+	offerings, err := s.catalog(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+
+	arch := req.Arch
+	if arch == "" {
+		arch = "amd64"
+	}
+
+	// 先按规格筛, 同一机型的多个可用区放在一起
+	byType := map[string][]cloud.Offering{}
+	for _, off := range offerings {
+		if !off.Launchable || off.Arch != arch || off.FamilyLevel == "credit_entry" {
+			continue
+		}
+		if off.CPU < req.CPU || off.MemoryGiB < req.MemoryGiB {
+			continue
+		}
+		if req.InstanceType != "" && off.InstanceType != req.InstanceType {
+			continue
+		}
+		if req.Zone != "" && off.Zone != req.Zone {
+			continue
+		}
+		byType[off.InstanceType] = append(byType[off.InstanceType], off)
+	}
+	if len(byType) == 0 {
+		return nil, fmt.Errorf("no spot instance type in %s has at least %d cpu and %g GiB memory", region, req.CPU, req.MemoryGiB)
+	}
+
+	// 只给规格最贴近的十几种查价, 查价接口每个地域每分钟限 500 次
+	types := make([]cloud.Offering, 0, len(byType))
+	for _, offs := range byType {
+		types = append(types, offs[0])
+	}
+	slices.SortFunc(types, func(a, b cloud.Offering) int {
+		return cmp.Or(
+			cmp.Compare(a.CPU, b.CPU),
+			cmp.Compare(a.MemoryGiB, b.MemoryGiB),
+			cmp.Compare(a.InstanceType, b.InstanceType),
+		)
+	})
+	if len(types) > 15 {
+		types = types[:15]
+	}
+
+	var quotes []Quote
+	for _, t := range types {
+		prices, err := s.spotPrices(ctx, region, t.InstanceType)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, off := range byType[t.InstanceType] {
+			idx := slices.IndexFunc(prices, func(p cloud.SpotPrice) bool { return p.Zone == off.Zone })
+			if idx < 0 {
+				continue
+			}
+			if req.Volume {
+				ok, err := s.cloud.DataDiskSupported(ctx, region, off.Zone, off.InstanceType, s.cfg.VolumeCategory)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			}
+
+			quotes = append(quotes, Quote{
+				Region:           region,
+				Zone:             off.Zone,
+				InstanceType:     off.InstanceType,
+				CPU:              off.CPU,
+				MemoryGiB:        off.MemoryGiB,
+				Arch:             off.Arch,
+				FamilyLevel:      off.FamilyLevel,
+				PricePerHour:     prices[idx].PricePerHour,
+				Currency:         prices[idx].Currency,
+				InterruptionRate: off.InterruptionRate,
+			})
+		}
+	}
+	if len(quotes) == 0 {
+		return nil, fmt.Errorf("no priced spot offering in %s matches the request", region)
+	}
+
+	slices.SortFunc(quotes, func(a, b Quote) int {
+		return cmp.Or(
+			cmp.Compare(a.PricePerHour, b.PricePerHour),
+			cmp.Compare(a.CPU, b.CPU),
+			cmp.Compare(a.Zone, b.Zone),
+		)
+	})
+	if len(quotes) > 8 {
+		quotes = quotes[:8]
+	}
+	return quotes, nil
+}
+
+/**
+ * catalog 返回地域里在售的 spot 机型, 缓存 10 分钟。
+ */
+func (s *Service) catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
+	s.mu.Lock()
+	cached, ok := s.catalogs[region]
+	s.mu.Unlock()
+	if ok && time.Since(cached.at) < 10*time.Minute {
+		return cached.offerings, nil
+	}
+
+	offerings, err := s.cloud.Catalog(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.catalogs[region] = cachedCatalog{offerings: offerings, at: time.Now()}
+	s.mu.Unlock()
+	return offerings, nil
+}
+
+/**
+ * spotPrices 返回一种机型各可用区的 spot 价, 缓存 2 分钟。
+ */
+func (s *Service) spotPrices(ctx context.Context, region, instanceType string) ([]cloud.SpotPrice, error) {
+	key := region + "/" + instanceType
+	s.mu.Lock()
+	cached, ok := s.prices[key]
+	s.mu.Unlock()
+	if ok && time.Since(cached.at) < 2*time.Minute {
+		return cached.prices, nil
+	}
+
+	prices, err := s.cloud.SpotPrices(ctx, region, instanceType)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.prices[key] = cachedPrices{prices: prices, at: time.Now()}
+	s.mu.Unlock()
+	return prices, nil
+}
+
+/**
+ * image 返回地域里镜像族的最新镜像, 缓存一天。
+ */
+func (s *Service) image(ctx context.Context, region string) (string, error) {
+	s.mu.Lock()
+	cached, ok := s.images[region]
+	s.mu.Unlock()
+	if ok && time.Since(cached.at) < 24*time.Hour {
+		return cached.id, nil
+	}
+
+	id, err := s.cloud.ImageFromFamily(ctx, region, s.cfg.ImageFamily)
+	if err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	s.images[region] = cachedImage{id: id, at: time.Now()}
+	s.mu.Unlock()
+	return id, nil
+}
+
+/**
+ * List 列出所有地域里还活着的 slot。
+ */
+func (s *Service) List(ctx context.Context) ([]SlotView, error) {
+	views := []SlotView{}
+	for _, region := range s.cfg.Regions {
+		slots, err := s.cloud.ListSlots(ctx, region, map[string]string{kindTag: "slot"})
+		if err != nil {
+			return nil, err
+		}
+		for _, slot := range slots {
+			views = append(views, toView(slot))
+		}
+	}
+
+	slices.SortFunc(views, func(a, b SlotView) int {
+		return a.CreatedAt.Compare(b.CreatedAt)
+	})
+	return views, nil
+}
+
+func toView(slot alicloud.Slot) SlotView {
+	// tag 是开机时自己写的, 解析不了就当 0
+	price, _ := strconv.ParseFloat(slot.Tags[priceTag], 64)
+
+	view := SlotView{
+		Name:         slot.Tags[slotTag],
+		ID:           slot.ID,
+		Region:       slot.Region,
+		Zone:         slot.Zone,
+		InstanceType: slot.InstanceType,
+		CPU:          slot.CPU,
+		MemoryGiB:    slot.MemoryGiB,
+		Status:       slot.Status,
+		PublicIP:     slot.PublicIP,
+		PrivateIP:    slot.PrivateIP,
+		SSHPort:      sshPort,
+		SSHUser:      "root",
+		PricePerHour: price,
+		CreatedAt:    slot.CreatedAt,
+		ReleaseAt:    slot.ReleaseAt,
+		Reclaiming:   slot.Reclaiming,
+		Volume:       slot.Tags[volumeTag],
+		Owner:        slot.Tags[ownerTag],
+	}
+	return view
+}
+
+/**
+ * find 按名字找一台活着的 slot。
+ */
+func (s *Service) find(ctx context.Context, name string) (alicloud.Slot, error) {
+	for _, region := range s.cfg.Regions {
+		slots, err := s.cloud.ListSlots(ctx, region, map[string]string{kindTag: "slot", slotTag: name})
+		if err != nil {
+			return alicloud.Slot{}, err
+		}
+		if len(slots) > 0 {
+			return slots[0], nil
+		}
+	}
+	return alicloud.Slot{}, fmt.Errorf("slot %s not found", name)
+}
+
+/**
+ * Create 按规格开最便宜的一台 slot, 等到 ssh 端口能连上才返回。
+ */
+func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, error) {
+	region, err := s.region(req.Region)
+	if err != nil {
+		return SlotView{}, err
+	}
+	req.Region = region
+
+	ttl := req.TTLMinutes
+	if ttl == 0 {
+		ttl = s.cfg.DefaultTTLMinutes
+	}
+	if ttl < 60 || ttl > s.cfg.MaxTTLMinutes {
+		return SlotView{}, fmt.Errorf("ttl_minutes must be between 60 and %d", s.cfg.MaxTTLMinutes)
+	}
+
+	keys := append(slices.Clone(s.cfg.AuthorizedKeys), req.SSHKeys...)
+	if len(keys) == 0 {
+		return SlotView{}, errors.New("no ssh public key: pass ssh_public_key or set authorized_keys in the config")
+	}
+
+	name := "slot-" + strings.ToLower(rand.Text()[:6])
+
+	if req.Volume == "" {
+		quotes, err := s.Quote(ctx, req.QuoteRequest)
+		if err != nil {
+			return SlotView{}, err
+		}
+		return s.launch(ctx, name, req, quotes[0], ttl, keys, "")
+	}
+
+	lock := s.volumeLock(req.Volume)
+	lock.Lock()
+	defer lock.Unlock()
+
+	quote, diskID, err := s.prepareVolume(ctx, name, req)
+	if err != nil {
+		return SlotView{}, err
+	}
+	return s.launch(ctx, name, req, quote, ttl, keys, diskID)
+}
+
+/**
+ * launch 检查上限后开机, 等它跑起来、挂好盘、ssh 能连; 中途失败就把机器删掉。
+ */
+func (s *Service) launch(ctx context.Context, name string, req CreateRequest, quote Quote, ttl int, keys []string, diskID string) (SlotView, error) {
+	image, err := s.image(ctx, req.Region)
+	if err != nil {
+		return SlotView{}, err
+	}
+
+	tags := map[string]string{
+		kindTag:  "slot",
+		slotTag:  name,
+		priceTag: strconv.FormatFloat(quote.PricePerHour, 'f', -1, 64),
+	}
+	if req.Volume != "" {
+		tags[volumeTag] = req.Volume
+	}
+	if req.Owner != "" {
+		tags[ownerTag] = req.Owner
+	}
+
+	spec := alicloud.SlotSpec{
+		Name:          name,
+		Region:        req.Region,
+		Zone:          quote.Zone,
+		InstanceType:  quote.InstanceType,
+		ImageID:       image,
+		UserData:      bootScript(keys, diskID),
+		BandwidthMbps: s.cfg.BandwidthMbps,
+		ReleaseAt:     time.Now().Add(time.Duration(ttl) * time.Minute),
+		Tags:          tags,
+	}
+
+	id, err := s.launchWithinLimits(ctx, spec, quote.PricePerHour)
+	if err != nil {
+		return SlotView{}, err
+	}
+	log.Printf("[Info] slot %s launched as %s, %s in %s at %g/h", name, id, quote.InstanceType, quote.Zone, quote.PricePerHour)
+
+	slot, err := s.waitReady(ctx, name, diskID)
+	if err != nil {
+		// 开出来却用不了的机器不留着计费
+		delErr := s.cloud.DeleteSlot(context.WithoutCancel(ctx), req.Region, id)
+		if delErr != nil {
+			log.Printf("[Error] slot %s (%s) failed and could not be deleted: %v", name, id, delErr)
+		}
+		return SlotView{}, fmt.Errorf("slot %s (%s): %w", name, id, err)
+	}
+	return toView(slot), nil
+}
+
+/**
+ * launchWithinLimits 在台数和每小时花费上限内开一台, 返回实例 ID。
+ */
+func (s *Service) launchWithinLimits(ctx context.Context, spec alicloud.SlotSpec, price float64) (string, error) {
+	s.launchMu.Lock()
+	defer s.launchMu.Unlock()
+
+	slots, err := s.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(slots) >= s.cfg.MaxSlots {
+		return "", fmt.Errorf("already %d slots alive, the limit is %d; drop one first", len(slots), s.cfg.MaxSlots)
+	}
+
+	spend := price
+	for _, slot := range slots {
+		spend += slot.PricePerHour
+	}
+	if spend > s.cfg.MaxSpendPerHour {
+		return "", fmt.Errorf("spend would be %.4f/h with this slot, the limit is %g/h", spend, s.cfg.MaxSpendPerHour)
+	}
+
+	return s.cloud.LaunchSlot(ctx, spec)
+}
+
+/**
+ * waitReady 等 slot 跑起来, 有盘就挂上, 再等 ssh 端口能连。
+ */
+func (s *Service) waitReady(ctx context.Context, name, diskID string) (alicloud.Slot, error) {
+	var slot alicloud.Slot
+	err := poll(ctx, 3*time.Second, 5*time.Minute, func() (bool, error) {
+		found, err := s.find(ctx, name)
+		if err != nil {
+			return false, err
+		}
+		slot = found
+		return slot.Status == "Running" && slot.PublicIP != "", nil
+	})
+	if err != nil {
+		return alicloud.Slot{}, fmt.Errorf("wait running: %w", err)
+	}
+
+	if diskID != "" {
+		err = s.cloud.AttachDisk(ctx, slot.Region, diskID, slot.ID)
+		if err != nil {
+			return alicloud.Slot{}, err
+		}
+		err = s.waitDisk(ctx, slot.Region, diskID, "In_use")
+		if err != nil {
+			return alicloud.Slot{}, err
+		}
+	}
+
+	// 开机脚本挂好盘以后才把 sshd 切到 443, 读到 ssh banner 就是都准备好了
+	addr := net.JoinHostPort(slot.PublicIP, strconv.Itoa(sshPort))
+	err = poll(ctx, 3*time.Second, 6*time.Minute, func() (bool, error) {
+		return sshAnswers(addr), nil
+	})
+	if err != nil {
+		return alicloud.Slot{}, fmt.Errorf("wait ssh on %s: %w", addr, err)
+	}
+	return slot, nil
+}
+
+/**
+ * sshAnswers 判断地址上是不是 sshd 在应答, 只连上 TCP 不算 (出口代理会替对方先握手)。
+ */
+func sshAnswers(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		closeErr := conn.Close()
+		if closeErr != nil {
+			log.Printf("[Warning] close probe to %s: %v", addr, closeErr)
+		}
+	}()
+
+	err = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err != nil {
+		return false
+	}
+	banner := make([]byte, 4)
+	_, err = io.ReadFull(conn, banner)
+	return err == nil && string(banner) == "SSH-"
+}
+
+/**
+ * Extend 把 slot 的释放时间改成从现在起 ttl 分钟后。
+ */
+func (s *Service) Extend(ctx context.Context, name string, ttl int) (SlotView, error) {
+	if ttl < 60 || ttl > s.cfg.MaxTTLMinutes {
+		return SlotView{}, fmt.Errorf("ttl_minutes must be between 60 and %d", s.cfg.MaxTTLMinutes)
+	}
+
+	slot, err := s.find(ctx, name)
+	if err != nil {
+		return SlotView{}, err
+	}
+
+	err = s.cloud.SetReleaseTime(ctx, slot.Region, slot.ID, time.Now().Add(time.Duration(ttl)*time.Minute))
+	if err != nil {
+		return SlotView{}, err
+	}
+
+	slot, err = s.find(ctx, name)
+	if err != nil {
+		return SlotView{}, err
+	}
+	return toView(slot), nil
+}
+
+/**
+ * Drop 释放 slot, 挂着的持久盘留下。
+ */
+func (s *Service) Drop(ctx context.Context, name string) error {
+	slot, err := s.find(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	err = s.cloud.DeleteSlot(ctx, slot.Region, slot.ID)
+	if err != nil {
+		return err
+	}
+	log.Printf("[Info] slot %s (%s) dropped", name, slot.ID)
+	return nil
+}
+
+/**
+ * bootScript 是 slot 的开机脚本: 放公钥、挂持久盘到 /work, 最后让 sshd 也听 443。
+ */
+func bootScript(keys []string, diskID string) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/bash\nset -euo pipefail\n\n")
+
+	b.WriteString("mkdir -p /root/.ssh\nchmod 700 /root/.ssh\ncat >> /root/.ssh/authorized_keys <<'EOF'\n")
+	for _, key := range keys {
+		b.WriteString(strings.TrimSpace(key) + "\n")
+	}
+	b.WriteString("EOF\nchmod 600 /root/.ssh/authorized_keys\n\n")
+
+	if diskID != "" {
+		// 云盘的 virtio / nvme 序列号是盘 ID 去掉 d- 前缀, 最长 20 个字符
+		serial := strings.TrimPrefix(diskID, "d-")
+		if len(serial) > 20 {
+			serial = serial[:20]
+		}
+		fmt.Fprintf(&b, `dev=""
+for i in $(seq 900); do
+  dev=$(ls /dev/disk/by-id/ 2>/dev/null | grep -- '%s' | grep -v -- '-part' | head -n1 || true)
+  if [ -n "$dev" ]; then dev="/dev/disk/by-id/$dev"; break; fi
+  sleep 1
+done
+if [ -z "$dev" ]; then echo "volume %s never showed up" >&2; exit 1; fi
+if ! blkid "$dev" >/dev/null 2>&1; then mkfs.ext4 -q -L work "$dev"; fi
+mkdir -p /work
+mount "$dev" /work
+echo "UUID=$(blkid -s UUID -o value "$dev") /work ext4 defaults,nofail 0 2" >> /etc/fstab
+
+`, serial, diskID)
+	}
+
+	b.WriteString(`cat > /etc/ssh/sshd_config.d/10-gleaner.conf <<'EOF'
+Port 22
+Port 443
+PasswordAuthentication no
+PermitRootLogin prohibit-password
+EOF
+systemctl daemon-reload
+if systemctl is-active --quiet ssh.socket; then
+  systemctl restart ssh.socket
+else
+  systemctl restart ssh
+fi
+`)
+	return b.String()
+}
+
+/**
+ * poll 每隔 interval 调一次 check, 直到它返回 true、出错或超时。
+ */
+func poll(ctx context.Context, interval, timeout time.Duration, check func() (bool, error)) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		done, err := check()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("timed out")
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}

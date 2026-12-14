@@ -1,0 +1,443 @@
+package spot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
+)
+
+/**
+ * VolumeView 是返回给调用方的一块持久盘。
+ */
+type VolumeView struct {
+	Name   string `json:"name"`
+	Region string `json:"region"`
+	// attached 挂在 slot 上, idle 闲置的云盘, hibernating 正在转快照, hibernated 只剩快照
+	State   string `json:"state"`
+	Zone    string `json:"zone,omitempty"`
+	SizeGiB int    `json:"size_gib"`
+	DiskID  string `json:"disk_id,omitempty"`
+	// 当前挂着它的 slot 实例
+	InstanceID string `json:"instance_id,omitempty"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	// 快照进度 0~100, 只在 hibernating 时有意义
+	Progress    int       `json:"progress,omitempty"`
+	IdleSince   time.Time `json:"idle_since,omitzero"`
+	HibernateAt time.Time `json:"hibernate_at,omitzero"`
+}
+
+// 一块持久盘在一个地域里的云盘和快照
+type volume struct {
+	name      string
+	region    string
+	disks     []alicloud.Disk
+	snapshots []alicloud.Snapshot
+}
+
+func (s *Service) volumeLock(name string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	lock, ok := s.volumeLocks[name]
+	if !ok {
+		lock = &sync.Mutex{}
+		s.volumeLocks[name] = lock
+	}
+	return lock
+}
+
+/**
+ * volumes 按名字汇总所有地域里带 volume tag 的云盘和快照。
+ */
+func (s *Service) volumes(ctx context.Context) (map[string]*volume, error) {
+	vols := map[string]*volume{}
+	get := func(name, region string) (*volume, error) {
+		v, ok := vols[name]
+		if !ok {
+			v = &volume{name: name, region: region}
+			vols[name] = v
+		}
+		if v.region != region {
+			return nil, fmt.Errorf("volume %s exists in both %s and %s", name, v.region, region)
+		}
+		return v, nil
+	}
+
+	for _, region := range s.cfg.Regions {
+		disks, err := s.cloud.ListDisks(ctx, region, map[string]string{kindTag: "volume"}, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, disk := range disks {
+			v, err := get(disk.Tags[volumeTag], region)
+			if err != nil {
+				return nil, err
+			}
+			v.disks = append(v.disks, disk)
+		}
+
+		snaps, err := s.cloud.ListSnapshots(ctx, region, map[string]string{kindTag: "volume"})
+		if err != nil {
+			return nil, err
+		}
+		for _, snap := range snaps {
+			v, err := get(snap.Tags[volumeTag], region)
+			if err != nil {
+				return nil, err
+			}
+			v.snapshots = append(v.snapshots, snap)
+		}
+	}
+
+	for _, v := range vols {
+		if len(v.disks) > 1 {
+			return nil, fmt.Errorf("volume %s has %d disks, expected at most one", v.name, len(v.disks))
+		}
+		slices.SortFunc(v.snapshots, func(a, b alicloud.Snapshot) int {
+			return b.CreatedAt.Compare(a.CreatedAt)
+		})
+	}
+	return vols, nil
+}
+
+/**
+ * latestSnapshot 返回持久盘最新一份做完的快照。
+ */
+func (v *volume) latestSnapshot() (alicloud.Snapshot, bool) {
+	for _, snap := range v.snapshots {
+		if snap.Status == "accomplished" {
+			return snap, true
+		}
+	}
+	return alicloud.Snapshot{}, false
+}
+
+/**
+ * view 算出持久盘当前的状态。
+ */
+func (s *Service) view(v *volume) VolumeView {
+	view := VolumeView{Name: v.name, Region: v.region}
+
+	if len(v.disks) == 0 {
+		snap, _ := v.latestSnapshot()
+		view.State = "hibernated"
+		view.SnapshotID = snap.ID
+		view.SizeGiB = snap.SourceGiB
+		return view
+	}
+
+	disk := v.disks[0]
+	view.Zone = disk.Zone
+	view.SizeGiB = disk.SizeGiB
+	view.DiskID = disk.ID
+	view.InstanceID = disk.InstanceID
+	if disk.Status != "Available" {
+		view.State = "attached"
+		return view
+	}
+
+	view.State = "idle"
+	view.IdleSince = idleSince(disk)
+	view.HibernateAt = view.IdleSince.Add(time.Duration(s.cfg.HibernateAfterHours) * time.Hour)
+	for _, snap := range v.snapshots {
+		if snap.SourceDiskID == disk.ID && snap.Status == "progressing" {
+			view.State = "hibernating"
+			view.SnapshotID = snap.ID
+			view.Progress = snap.Progress
+		}
+	}
+	return view
+}
+
+func idleSince(disk alicloud.Disk) time.Time {
+	if disk.DetachedAt.IsZero() {
+		return disk.CreatedAt
+	}
+	return disk.DetachedAt
+}
+
+/**
+ * ListVolumes 列出所有持久盘。
+ */
+func (s *Service) ListVolumes(ctx context.Context) ([]VolumeView, error) {
+	vols, err := s.volumes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	views := []VolumeView{}
+	for _, name := range slices.Sorted(maps.Keys(vols)) {
+		views = append(views, s.view(vols[name]))
+	}
+	return views, nil
+}
+
+/**
+ * prepareVolume 给要挂盘的 slot 选机型和可用区, 盘不在云盘形态时新建或从快照恢复, 返回报价和盘 ID。
+ */
+func (s *Service) prepareVolume(ctx context.Context, name string, req CreateRequest) (Quote, string, error) {
+	vols, err := s.volumes(ctx)
+	if err != nil {
+		return Quote{}, "", err
+	}
+
+	qr := req.QuoteRequest
+	qr.Volume = true
+
+	v, exists := vols[req.Volume]
+	if exists && v.region != req.Region {
+		return Quote{}, "", fmt.Errorf("volume %s lives in %s, not %s", req.Volume, v.region, req.Region)
+	}
+
+	// 云盘还在: 只能开在它的可用区
+	if exists && len(v.disks) > 0 {
+		disk := v.disks[0]
+		if disk.Status != "Available" {
+			return Quote{}, "", fmt.Errorf("volume %s is %s on instance %s; drop that slot first", req.Volume, disk.Status, disk.InstanceID)
+		}
+
+		qr.Zone = disk.Zone
+		quotes, err := s.Quote(ctx, qr)
+		if err != nil {
+			return Quote{}, "", fmt.Errorf("volume %s is in %s: %w", req.Volume, disk.Zone, err)
+		}
+		return quotes[0], disk.ID, nil
+	}
+
+	// 冬眠或新建: 先挑最便宜的可用区, 再在那里建盘
+	snapshotID := ""
+	size := req.VolumeGiB
+	if exists {
+		snap, ok := v.latestSnapshot()
+		if !ok {
+			return Quote{}, "", fmt.Errorf("volume %s has no disk and no finished snapshot", req.Volume)
+		}
+		snapshotID = snap.ID
+		size = snap.SourceGiB
+	}
+	if !exists && size < 20 {
+		return Quote{}, "", fmt.Errorf("volume %s does not exist; pass volume_gib (at least 20) to create it", req.Volume)
+	}
+
+	quotes, err := s.Quote(ctx, qr)
+	if err != nil {
+		return Quote{}, "", err
+	}
+	quote := quotes[0]
+
+	tags := map[string]string{kindTag: "volume", volumeTag: req.Volume}
+	diskID, err := s.cloud.CreateDisk(ctx, req.Region, quote.Zone, s.cfg.VolumeCategory, size, snapshotID, req.Volume, tags)
+	if err != nil {
+		return Quote{}, "", err
+	}
+	log.Printf("[Info] volume %s: disk %s created in %s for %s (snapshot %q, %d GiB)", req.Volume, diskID, quote.Zone, name, snapshotID, size)
+
+	err = s.waitDisk(ctx, req.Region, diskID, "Available")
+	if err != nil {
+		return Quote{}, "", err
+	}
+	return quote, diskID, nil
+}
+
+/**
+ * waitDisk 等云盘进入某个状态。
+ */
+func (s *Service) waitDisk(ctx context.Context, region, diskID, status string) error {
+	err := poll(ctx, 3*time.Second, 5*time.Minute, func() (bool, error) {
+		disks, err := s.cloud.ListDisks(ctx, region, nil, []string{diskID})
+		if err != nil {
+			return false, err
+		}
+		if len(disks) == 0 {
+			return false, fmt.Errorf("disk %s disappeared", diskID)
+		}
+		return disks[0].Status == status, nil
+	})
+	if err != nil {
+		return fmt.Errorf("wait disk %s %s: %w", diskID, status, err)
+	}
+	return nil
+}
+
+/**
+ * DeleteVolume 删掉持久盘的云盘和所有快照, 挂着的不删。
+ */
+func (s *Service) DeleteVolume(ctx context.Context, name string) error {
+	lock := s.volumeLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+
+	vols, err := s.volumes(ctx)
+	if err != nil {
+		return err
+	}
+	v, ok := vols[name]
+	if !ok {
+		return fmt.Errorf("volume %s not found", name)
+	}
+
+	for _, disk := range v.disks {
+		if disk.Status != "Available" {
+			return fmt.Errorf("volume %s is %s on instance %s; drop that slot first", name, disk.Status, disk.InstanceID)
+		}
+	}
+
+	var errs []error
+	for _, disk := range v.disks {
+		errs = append(errs, s.cloud.DeleteDisk(ctx, v.region, disk.ID))
+	}
+	for _, snap := range v.snapshots {
+		errs = append(errs, s.cloud.DeleteSnapshot(ctx, v.region, snap.ID))
+	}
+	err = errors.Join(errs...)
+	if err != nil {
+		return err
+	}
+	log.Printf("[Info] volume %s deleted", name)
+	return nil
+}
+
+/**
+ * Hibernate 立刻让一块闲置的持久盘开始转快照, 快照做完后由后台删掉云盘。
+ */
+func (s *Service) Hibernate(ctx context.Context, name string) (VolumeView, error) {
+	lock := s.volumeLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+
+	vols, err := s.volumes(ctx)
+	if err != nil {
+		return VolumeView{}, err
+	}
+	v, ok := vols[name]
+	if !ok {
+		return VolumeView{}, fmt.Errorf("volume %s not found", name)
+	}
+
+	err = s.stepHibernate(ctx, v, true)
+	if err != nil {
+		return VolumeView{}, err
+	}
+
+	vols, err = s.volumes(ctx)
+	if err != nil {
+		return VolumeView{}, err
+	}
+	v, ok = vols[name]
+	if !ok {
+		return VolumeView{}, fmt.Errorf("volume %s disappeared", name)
+	}
+	return s.view(v), nil
+}
+
+/**
+ * RunHibernator 每 10 分钟检查一遍, 把闲置太久的持久盘转成快照。
+ */
+func (s *Service) RunHibernator(ctx context.Context) {
+	for {
+		vols, err := s.volumes(ctx)
+		if err != nil {
+			log.Printf("[Error] hibernator: %v", err)
+		}
+
+		for _, name := range slices.Sorted(maps.Keys(vols)) {
+			lock := s.volumeLock(name)
+			lock.Lock()
+			err = s.stepHibernate(ctx, vols[name], false)
+			lock.Unlock()
+			if err != nil {
+				log.Printf("[Error] hibernator: volume %s: %v", name, err)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Minute):
+		}
+	}
+}
+
+/**
+ * stepHibernate 往冬眠推进一步: 没快照就打快照, 快照做完就删云盘和旧快照; force 时不看闲置多久。
+ */
+func (s *Service) stepHibernate(ctx context.Context, v *volume, force bool) error {
+	if len(v.disks) == 0 {
+		return nil
+	}
+
+	// 拿锁前列出来的状态可能已经过时, 盘和快照都重新查
+	disks, err := s.cloud.ListDisks(ctx, v.region, nil, []string{v.disks[0].ID})
+	if err != nil {
+		return err
+	}
+	if len(disks) == 0 {
+		return nil
+	}
+	disk := disks[0]
+	if disk.Status != "Available" {
+		if force {
+			return fmt.Errorf("volume %s is %s on instance %s; drop that slot first", v.name, disk.Status, disk.InstanceID)
+		}
+		return nil
+	}
+
+	since := idleSince(disk)
+	if !force && time.Since(since) < time.Duration(s.cfg.HibernateAfterHours)*time.Hour {
+		return nil
+	}
+
+	snaps, err := s.cloud.ListSnapshots(ctx, v.region, map[string]string{kindTag: "volume", volumeTag: v.name})
+	if err != nil {
+		return err
+	}
+
+	// 只认这次闲置以后打的快照
+	var current *alicloud.Snapshot
+	for i, snap := range snaps {
+		if snap.SourceDiskID == disk.ID && !snap.CreatedAt.Before(since) {
+			current = &snaps[i]
+			break
+		}
+	}
+
+	if current == nil {
+		id, err := s.cloud.CreateSnapshot(ctx, v.region, disk.ID, v.name, map[string]string{kindTag: "volume", volumeTag: v.name})
+		if err != nil {
+			return err
+		}
+		log.Printf("[Info] volume %s: hibernating, snapshot %s of %s started", v.name, id, disk.ID)
+		return nil
+	}
+
+	switch current.Status {
+	case "progressing":
+		return nil
+	case "failed":
+		log.Printf("[Warning] volume %s: snapshot %s failed, deleting it to retry", v.name, current.ID)
+		return s.cloud.DeleteSnapshot(ctx, v.region, current.ID)
+	}
+
+	err = s.cloud.DeleteDisk(ctx, v.region, disk.ID)
+	if err != nil {
+		return err
+	}
+	for _, snap := range snaps {
+		if snap.ID == current.ID {
+			continue
+		}
+		err = s.cloud.DeleteSnapshot(ctx, v.region, snap.ID)
+		if err != nil {
+			return err
+		}
+	}
+	log.Printf("[Info] volume %s: hibernated into snapshot %s, disk %s deleted", v.name, current.ID, disk.ID)
+	return nil
+}

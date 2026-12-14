@@ -18,6 +18,7 @@ import (
 	"github.com/Alhamdulillah-R/gleaner/certs"
 	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/gateway"
+	"github.com/Alhamdulillah-R/gleaner/spot"
 	"github.com/Alhamdulillah-R/gleaner/wire"
 
 	_ "github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
@@ -48,6 +49,8 @@ func main() {
 		err = runStandalone(ctx, os.Args[2:])
 	case "cert":
 		err = runCert(os.Args[2:])
+	case "spot":
+		err = runSpot(ctx, os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -67,7 +70,31 @@ func usage() {
   gleaner standalone -config standalone.json   (brain and gateway in one process)
   gleaner agent   -driver <cloud driver>
   gleaner node    -driver <cloud driver>   (boot entry of the worker image, runs the agent)
-  gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key`)
+  gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key
+  gleaner spot    -config spot.json   (temporary spot machines over MCP, without brain or gateway)`)
+}
+
+/**
+ * runSpot 跑开临时 spot 机器的服务, 不依赖 brain 和 gateway。
+ */
+func runSpot(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("spot", flag.ExitOnError)
+	configPath := fs.String("config", "spot.json", "spot config file")
+	err := fs.Parse(args)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := spot.LoadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+
+	s, err := spot.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	return s.Run(ctx)
 }
 
 /**

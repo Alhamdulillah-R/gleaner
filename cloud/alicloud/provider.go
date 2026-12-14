@@ -16,6 +16,7 @@ import (
 	openapiutil "github.com/alibabacloud-go/darabonba-openapi/v2/utils"
 	ecs "github.com/alibabacloud-go/ecs-20140526/v7/client"
 	"github.com/alibabacloud-go/tea/dara"
+	"github.com/alibabacloud-go/tea/tea"
 	vpc "github.com/alibabacloud-go/vpc-20160428/v7/client"
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
@@ -821,8 +822,9 @@ func toFloat64(f float32) float64 {
 	return v
 }
 
+// ECS 和 VPC client 返回的是 tea 包的 SDKError, 不是 dara 的
 func errorCode(err error) string {
-	sdkErr := &dara.SDKError{}
+	sdkErr := &tea.SDKError{}
 	if errors.As(err, &sdkErr) {
 		return dara.StringValue(sdkErr.Code)
 	}
