@@ -205,6 +205,10 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 		if req.InstanceType != "" && off.InstanceType != req.InstanceType {
 			continue
 		}
+		// 1G 以下的机型开机后很快就没了响应, 点名要才给
+		if req.InstanceType == "" && off.MemoryGiB < 1 {
+			continue
+		}
 		if req.Zone != "" && off.Zone != req.Zone {
 			continue
 		}
