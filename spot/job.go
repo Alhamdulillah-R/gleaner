@@ -620,7 +620,7 @@ func (s *Service) finishJob(ctx context.Context, j *job, slot SlotView, phase, r
 	}
 
 	view := j.view()
-	summary := fmt.Sprintf("gleaner job %s is %s after %d rotations, spent %.2f CNY", j.name, phase, view.Rotations, view.Spent)
+	summary := fmt.Sprintf("gleaner job %s is %s after %d rotations, spent %.4f CNY", j.name, phase, view.Rotations, view.Spent)
 	if reason != "" {
 		summary += ": " + reason
 	}
