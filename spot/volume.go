@@ -464,10 +464,6 @@ func (s *Service) stepHibernate(ctx context.Context, v *volume, force bool) erro
 	}
 
 	since := idleSince(disk)
-	if !force && time.Since(since) < time.Duration(s.cfg.HibernateAfterHours)*time.Hour {
-		return nil
-	}
-
 	snaps, err := s.cloud.ListSnapshots(ctx, v.region, map[string]string{kindTag: "volume", volumeTag: v.name})
 	if err != nil {
 		return err
@@ -482,7 +478,11 @@ func (s *Service) stepHibernate(ctx context.Context, v *volume, force bool) erro
 		}
 	}
 
+	// 闲置够久才开始打快照; 调用方要求冬眠时已经打上的, 不管闲置多久都接着收尾
 	if current == nil {
+		if !force && time.Since(since) < time.Duration(s.cfg.HibernateAfterHours)*time.Hour {
+			return nil
+		}
 		id, err := s.cloud.CreateSnapshot(ctx, v.region, disk.ID, v.name, map[string]string{kindTag: "volume", volumeTag: v.name, osTag: v.os()})
 		if err != nil {
 			return err

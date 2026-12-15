@@ -29,10 +29,10 @@ func sshKey(token string) (ssh.Signer, string, error) {
 }
 
 /**
- * dialSlot 用 gleaner 的密钥以 root 登录 slot。
+ * dialSlot 用 gleaner 的密钥登录 slot, Linux 是 root, Windows 是 Administrator。
  */
-func (s *Service) dialSlot(ip string) (*ssh.Client, error) {
-	addr := net.JoinHostPort(ip, strconv.Itoa(sshPort))
+func (s *Service) dialSlot(slot SlotView) (*ssh.Client, error) {
+	addr := net.JoinHostPort(slot.PublicIP, strconv.Itoa(sshPort))
 	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
 	if err != nil {
 		return nil, err
@@ -45,7 +45,7 @@ func (s *Service) dialSlot(ip string) (*ssh.Client, error) {
 		return nil, err
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
-		User: "root",
+		User: slot.SSHUser,
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(s.signer)},
 		// slot 都是临时机器, 每台的主机密钥都不一样, 没有可比对的
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),

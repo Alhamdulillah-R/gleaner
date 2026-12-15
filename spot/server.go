@@ -107,8 +107,11 @@ type startJobInput struct {
 	MemoryGiB       float64 `json:"memory_gib,omitempty" jsonschema:"minimum memory in GiB"`
 	Arch            string  `json:"arch,omitempty" jsonschema:"amd64 (default) or arm64"`
 	InstanceType    string  `json:"instance_type,omitempty" jsonschema:"exact instance type"`
-	Run             string  `json:"run,omitempty" jsonschema:"bash script run as root in /work; it must pick up where the previous run stopped, exit 0 means the job is done and non-zero means it failed. Omit run and checkpoint to resume a stopped or stalled job with the scripts already on the volume"`
-	Checkpoint      string  `json:"checkpoint,omitempty" jsonschema:"bash script run while run is still alive when its slot must go (reclaim notice, rotation before the 1 hour protection ends, deadline, budget, stop); it must leave /work resumable within 170 s, after it run's process group is killed. New scripts are drilled once: after 90 s of run gleaner checkpoints and resumes on another slot"`
+	OS              string  `json:"os,omitempty" jsonschema:"linux (default) or windows; a volume only mounts on the system that formatted it"`
+	GPU             bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU; windows slots get the GRID driver before the job starts"`
+	Hibernate       bool    `json:"hibernate,omitempty" jsonschema:"turn the volume into a snapshot as soon as the job stops for any reason; start_job again restores it in the cheapest zone of its region. The job then only remains in the board post"`
+	Run             string  `json:"run,omitempty" jsonschema:"on linux a bash script run as root in /work (run.sh), on windows a PowerShell script run as SYSTEM in W:\\ (run.ps1); it must pick up where the previous run stopped, exit 0 means the job is done and non-zero means it failed. Omit run and checkpoint to resume a stopped or stalled job with the scripts already on the volume"`
+	Checkpoint      string  `json:"checkpoint,omitempty" jsonschema:"script in the same language as run, called while run is still alive when its slot must go (reclaim notice, rotation before the 1 hour protection ends, deadline, budget, stop); it must leave the volume resumable within 170 s, after it run's processes are killed (on windows no signal reaches run first, so checkpoint stops the work itself). New scripts are drilled once: after 90 s of run gleaner checkpoints and resumes on another slot"`
 	DeadlineMinutes int     `json:"deadline_minutes,omitempty" jsonschema:"checkpoint and stop this many minutes after start, default 360, at most 10080"`
 	Budget          float64 `json:"budget" jsonschema:"checkpoint and stop once the job's slots have cost this many CNY in total"`
 	Notify          string  `json:"notify" jsonschema:"coin namespace of the calling session; when the job ends or stalls gleaner posts to the coin board with this tag"`
@@ -128,6 +131,9 @@ func (in startJobInput) request() JobRequest {
 		MemoryGiB:       in.MemoryGiB,
 		Arch:            in.Arch,
 		InstanceType:    in.InstanceType,
+		OS:              in.OS,
+		GPU:             in.GPU,
+		Hibernate:       in.Hibernate,
 		Run:             in.Run,
 		Checkpoint:      in.Checkpoint,
 		DeadlineMinutes: in.DeadlineMinutes,

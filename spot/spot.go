@@ -977,6 +977,10 @@ New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value 'C:\Wind
 New-NetFirewallRule -Name gleaner-ssh -DisplayName 'gleaner ssh' -Direction Inbound -Protocol TCP -LocalPort 22,443 -Action Allow | Out-Null
 Start-Service sshd
 'sshd ready'
+
+# 自动更新装完会重启机器, 跑到一半的 job 就断了
+New-Item -Path HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU -Force | Out-Null
+New-ItemProperty -Path HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU -Name NoAutoUpdate -Value 1 -PropertyType DWord -Force | Out-Null
 `)
 
 	if diskID != "" {

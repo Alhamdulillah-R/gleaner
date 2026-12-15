@@ -64,17 +64,36 @@ created in, so slots for it can only launch there.
 
 A job is a long task that should survive reclaims. The caller hands over two scripts:
 
-- `run`: started from the top on every slot; it must continue from what is on `/work`.
+- `run`: started from the top on every slot; it must continue from what is on the volume.
   Exit 0 means done, anything else means failed (no retry).
 - `checkpoint`: called while `run` is still alive when its slot has to go; it must leave
-  `/work` resumable within 170 s. Afterwards `run`'s process group is killed.
+  the volume resumable within 170 s. Afterwards `run`'s processes are killed.
+
+| | `os: linux` (default) | `os: windows` |
+|---|---|---|
+| scripts | bash, as root | PowerShell, as SYSTEM |
+| volume | `/work` | `W:\` |
+| job files and logs | `/work/.gleaner/` | `W:\.gleaner\` |
+| watchdog | systemd unit `gleaner-job` | scheduled task `gleaner-job` |
+| after `checkpoint` | `run`'s process group is killed | `run`'s process tree is killed |
+
+Windows has no SIGINT to send, so a Windows `checkpoint` stops the work itself. Windows
+slots also turn off automatic updates, which would reboot them mid-job.
+
+A slot that is lost (or dropped while `run` still writes) does not flush the volume. Write
+progress files to a temp file, flush it, then rename it over the old one, and validate what
+you read back. On Linux a rename is enough; on NTFS a renamed file that was never flushed
+can come back as zeros, so flush it first (`$file.Flush($true)` on a `FileStream`).
 
 | MCP tool | REST |
 |---|---|
 | `start_job` | `POST /v1/jobs` |
 | `job_status` | `GET /v1/jobs/{name}` |
 | `list_jobs` | `GET /v1/jobs` |
-| `stop_job` | `DELETE /v1/jobs/{name}` |
+| `stop_job` | `POST /v1/jobs/{name}/stop` |
+
+The Python client [gleaner-sdk](https://github.com/Alhamdulillah-R/gleaner-sdk) wraps these
+and the slot and volume calls.
 
 The job's name is its volume's name. A watchdog on the slot runs the scripts; gleaner
 polls it over ssh and moves the job to a new slot with the same volume when:
@@ -93,6 +112,11 @@ A job stops at `done`, `failed`, `deadline`, `over_budget`, `stopped`, or `stall
 slot launches in the volume's zone after three tries. On every stop gleaner posts to the
 coin board with the caller's `notify` tag, including the events and the last lines of
 `run.log`.
+
+With `hibernate: true` the volume turns into a snapshot as soon as the job stops. Calling
+`start_job` again with the same name restores it in the cheapest zone of its region; without
+`run` and `checkpoint` it reuses the scripts on the volume. The job's state lived in the
+disk's tags, so once the disk is gone the board post is its only record.
 
 Checkpoint scripts for builds should interrupt the compilers as well as make:
 `pkill -INT -x make; pkill -INT -x cc1plus`. make alone waits for running compiles to

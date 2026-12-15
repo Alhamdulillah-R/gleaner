@@ -26,6 +26,7 @@ const jobRotationsTag = "gleaner-job-rotations"
 const jobNotifyTag = "gleaner-job-notify"
 const jobReasonTag = "gleaner-job-reason"
 const jobAvoidTag = "gleaner-job-avoid"
+const jobHibernateTag = "gleaner-job-hibernate"
 
 // 盘上放 job 脚本、状态和日志的目录
 const jobDir = "/work/.gleaner"
@@ -51,6 +52,11 @@ type JobRequest struct {
 	Protect bool
 	// 中断率上限 (0~1), 0 表示不限
 	MaxInterruptionRate float64
+	// linux (默认) 跑 bash 脚本, windows 跑 PowerShell 脚本, 盘只能挂回格式化它的系统
+	OS  string
+	GPU bool
+	// 停下时 (不管做完没有) 把盘转成快照, 下次 start_job 从快照恢复到地域里最便宜的可用区
+	Hibernate bool
 	// 都为空表示沿用盘上已有的脚本
 	Run        string
 	Checkpoint string
@@ -72,6 +78,8 @@ type JobView struct {
 	Phase     string    `json:"phase"`
 	Reason    string    `json:"reason,omitempty"`
 	Region    string    `json:"region"`
+	OS        string    `json:"os"`
+	Hibernate bool      `json:"hibernate"`
 	Slot      string    `json:"slot,omitempty"`
 	Deadline  time.Time `json:"deadline"`
 	Budget    float64   `json:"budget"`
@@ -96,6 +104,7 @@ type job struct {
 	spent     float64
 	rotations int
 	notify    string
+	hibernate bool
 	phase     string
 	reason    string
 	slot      string
@@ -117,6 +126,10 @@ type jobEnd struct {
 
 func (j *job) active() bool {
 	return j.phase == "drilling" || j.phase == "running"
+}
+
+func (j *job) host() jobHost {
+	return hostFor(j.spec.OS)
 }
 
 func (j *job) event(format string, args ...any) {
@@ -156,6 +169,8 @@ func (j *job) view() JobView {
 		Phase:     j.phase,
 		Reason:    j.reason,
 		Region:    j.region,
+		OS:        j.spec.OS,
+		Hibernate: j.hibernate,
 		Slot:      j.slot,
 		Deadline:  j.deadline,
 		Budget:    j.budget,
@@ -196,6 +211,13 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 	if err != nil {
 		return JobView{}, err
 	}
+	osName := req.OS
+	if osName == "" {
+		osName = "linux"
+	}
+	if osName != "linux" && osName != "windows" {
+		return JobView{}, fmt.Errorf("os must be linux or windows, got %q", req.OS)
+	}
 
 	j := &job{
 		name:   req.Name,
@@ -207,6 +229,8 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 			MemoryGiB:    req.MemoryGiB,
 			Arch:         req.Arch,
 			InstanceType: req.InstanceType,
+			OS:           osName,
+			GPU:          req.GPU,
 			Protect:      req.Protect,
 
 			MaxInterruptionRate: req.MaxInterruptionRate,
@@ -214,6 +238,7 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 		deadline:  time.Now().Add(time.Duration(deadline) * time.Minute),
 		budget:    req.Budget,
 		notify:    req.Notify,
+		hibernate: req.Hibernate,
 		phase:     "running",
 		reclaimed: map[string]time.Time{},
 	}
@@ -231,22 +256,23 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 	s.jobs[req.Name] = j
 	s.mu.Unlock()
 
+	host := j.host()
+	run, checkpoint := host.script("run"), host.script("checkpoint")
 	prepare := func(client *ssh.Client) error {
 		if req.Run == "" {
-			_, err := runRemote(client, "test -f "+jobDir+"/run.sh -a -f "+jobDir+"/checkpoint.sh", "")
-			if err != nil {
-				return fmt.Errorf("volume %s has no run.sh and checkpoint.sh from an earlier job, pass run and checkpoint", req.Name)
+			if !host.hasScripts(client) {
+				return fmt.Errorf("volume %s has no %s and %s from an earlier job, pass run and checkpoint", req.Name, run, checkpoint)
 			}
 			return nil
 		}
 
-		_, err := runRemote(client, "mkdir -p "+jobDir+" && cat > "+jobDir+"/run.sh", req.Run)
+		err := host.writeFile(client, run, req.Run)
 		if err != nil {
-			return fmt.Errorf("write run.sh: %w", err)
+			return fmt.Errorf("write %s: %w", run, err)
 		}
-		_, err = runRemote(client, "cat > "+jobDir+"/checkpoint.sh", req.Checkpoint)
+		err = host.writeFile(client, checkpoint, req.Checkpoint)
 		if err != nil {
-			return fmt.Errorf("write checkpoint.sh: %w", err)
+			return fmt.Errorf("write %s: %w", checkpoint, err)
 		}
 		return nil
 	}
@@ -309,7 +335,7 @@ func (s *Service) launchJobSlot(ctx context.Context, j *job, volumeGiB int, owne
  * startWatchdog 登录 slot, 跑 prepare, 写好看门狗脚本和盘上的 tag, 用 systemd 把看门狗挂到后台。
  */
 func (s *Service) startWatchdog(ctx context.Context, j *job, slot SlotView, prepare func(*ssh.Client) error) error {
-	client, err := s.dialSlot(slot.PublicIP)
+	client, err := s.dialSlot(slot)
 	if err != nil {
 		return fmt.Errorf("ssh: %w", err)
 	}
@@ -322,22 +348,11 @@ func (s *Service) startWatchdog(ctx context.Context, j *job, slot SlotView, prep
 		}
 	}
 
-	_, err = runRemote(client, "cat > "+jobDir+"/watchdog.sh", watchdogScript)
-	if err != nil {
-		return fmt.Errorf("write watchdog.sh: %w", err)
-	}
-
 	err = s.saveJob(ctx, j)
 	if err != nil {
 		return err
 	}
-
-	// 上一台留下的状态要先删, 不然第一轮轮询会读到它
-	out, err := runRemote(client, "cd "+jobDir+" && rm -f status checkpoint.request && systemd-run --unit=gleaner-job --collect --quiet bash "+jobDir+"/watchdog.sh", "")
-	if err != nil {
-		return fmt.Errorf("start watchdog: %w: %s", err, strings.TrimSpace(out))
-	}
-	return nil
+	return j.host().startWatchdog(client)
 }
 
 /**
@@ -356,7 +371,7 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 	}
 
 	j.mu.Lock()
-	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s;zone=%s;protect=%d;irate=%g", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType, j.spec.Zone, spotDuration(j.spec.Protect), j.spec.MaxInterruptionRate)
+	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s;zone=%s;protect=%d;irate=%g;os=%s;gpu=%t", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType, j.spec.Zone, spotDuration(j.spec.Protect), j.spec.MaxInterruptionRate, j.spec.OS, j.spec.GPU)
 	reason := j.reason
 	if len(reason) > 120 {
 		reason = reason[:120]
@@ -393,6 +408,7 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 		jobNotifyTag:    j.notify,
 		jobReasonTag:    reason,
 		jobAvoidTag:     avoid,
+		jobHibernateTag: strconv.FormatBool(j.hibernate),
 	}
 	j.mu.Unlock()
 
@@ -425,7 +441,7 @@ func (s *Service) superviseJob(j *job, slot SlotView) {
 			if end.code == 0 {
 				s.finishJob(ctx, j, slot, "done", "")
 			} else {
-				s.finishJob(ctx, j, slot, "failed", fmt.Sprintf("run.sh exited %d on %s", end.code, slot.Name))
+				s.finishJob(ctx, j, slot, "failed", fmt.Sprintf("%s exited %d on %s", j.host().script("run"), end.code, slot.Name))
 			}
 			return
 		case "broken":
@@ -433,7 +449,7 @@ func (s *Service) superviseJob(j *job, slot SlotView) {
 			return
 		case "checkpointed":
 			if end.code != 0 {
-				s.finishJob(ctx, j, slot, "failed", fmt.Sprintf("checkpoint.sh exited %d on %s (%s)", end.code, slot.Name, end.reason))
+				s.finishJob(ctx, j, slot, "failed", fmt.Sprintf("%s exited %d on %s (%s)", j.host().script("checkpoint"), end.code, slot.Name, end.reason))
 				return
 			}
 			j.event("checkpointed on %s for %s in %s s", slot.Name, end.reason, end.detail)
@@ -516,22 +532,20 @@ func (s *Service) watchJobSlot(ctx context.Context, j *job, slot SlotView) jobEn
 		}
 	}()
 
+	host := j.host()
 	requested := ""
 	var failingSince, idleSince, runStarted time.Time
 	for {
 		time.Sleep(5 * time.Second)
 
-		var out string
+		var status string
+		var alive bool
 		var err error
 		if client == nil {
-			client, err = s.dialSlot(slot.PublicIP)
+			client, err = s.dialSlot(slot)
 		}
 		if err == nil {
-			out, err = runRemote(client, "printf '%s|' \"$(cat "+jobDir+"/status 2>/dev/null)\"; systemctl is-active gleaner-job", "")
-			// is-active 不是 active 时退出码非 0, 有输出就算读到了
-			if err != nil && strings.Contains(out, "|") {
-				err = nil
-			}
+			status, alive, err = host.status(client)
 		}
 		if err != nil {
 			if client != nil {
@@ -563,7 +577,6 @@ func (s *Service) watchJobSlot(ctx context.Context, j *job, slot SlotView) jobEn
 			}
 		}
 
-		status, state, _ := strings.Cut(strings.TrimSpace(out), "|")
 		// 看门狗写的是 running <开始时间>, exited <退出码>, checkpointed <退出码> <原因> <秒数>
 		fields := append(strings.Fields(status), "", "", "", "")
 		switch fields[0] {
@@ -585,12 +598,12 @@ func (s *Service) watchJobSlot(ctx context.Context, j *job, slot SlotView) jobEn
 		}
 
 		// 还没写出结局, 看门狗却不在跑了
-		if state != "active" && state != "activating" {
+		if !alive {
 			if idleSince.IsZero() {
 				idleSince = time.Now()
 			}
 			if time.Since(idleSince) > 30*time.Second {
-				return jobEnd{kind: "broken", detail: fmt.Sprintf("watchdog on %s stopped without a result (status %q, unit %s)", slot.Name, status, state)}
+				return jobEnd{kind: "broken", detail: fmt.Sprintf("watchdog on %s stopped without a result (status %q)", slot.Name, status)}
 			}
 		} else {
 			idleSince = time.Time{}
@@ -603,7 +616,7 @@ func (s *Service) watchJobSlot(ctx context.Context, j *job, slot SlotView) jobEn
 		if reason == "" {
 			continue
 		}
-		_, err = runRemote(client, "echo "+reason+" > "+jobDir+"/checkpoint.request", "")
+		err = host.requestCheckpoint(client, reason)
 		if err != nil {
 			log.Printf("[Warning] job %s: request checkpoint on %s: %v", j.name, slot.Name, err)
 			continue
@@ -666,12 +679,28 @@ func (s *Service) finishJob(ctx context.Context, j *job, slot SlotView, phase, r
 		log.Printf("[Error] job %s: save state: %v", j.name, err)
 	}
 
+	// 冬眠后云盘连同 job 的 tag 一起删掉, 这个 job 只在敲敲的帖子里留下记录
+	hibernated := false
+	if j.hibernate {
+		_, err = s.Hibernate(ctx, j.name)
+		if err != nil {
+			log.Printf("[Error] job %s: hibernate the volume: %v", j.name, err)
+			j.event("hibernate failed: %v", err)
+		} else {
+			hibernated = true
+			j.event("volume hibernating")
+		}
+	}
+
 	view := j.view()
 	summary := fmt.Sprintf("gleaner job %s is %s after %d rotations, spent %.4f CNY", j.name, phase, view.Rotations, view.Spent)
 	if reason != "" {
 		summary += ": " + reason
 	}
-	if phase == "stalled" {
+	switch {
+	case hibernated:
+		summary += ". The volume is hibernating into a snapshot; start_job again (without run to reuse the scripts) restores it in the cheapest zone of " + j.region + "."
+	case phase == "stalled":
 		summary += ". The volume stays in its zone; move it or start_job again without run to resume."
 	}
 	if len(summary) > 480 {
@@ -692,19 +721,20 @@ func (s *Service) finishJob(ctx context.Context, j *job, slot SlotView, phase, r
  * jobLog 读 slot 上 run.log 的最后 40 行, 读不到时为空。
  */
 func (s *Service) jobLog(slot SlotView) string {
-	client, err := s.dialSlot(slot.PublicIP)
+	client, err := s.dialSlot(slot)
 	if err != nil {
 		log.Printf("[Warning] read job log on %s: %v", slot.Name, err)
 		return ""
 	}
 	defer closeConn(client, "ssh to "+slot.Name)
 
-	out, err := runRemote(client, "tail -n 40 "+jobDir+"/run.log", "")
+	out, err := hostFor(slot.OS).logTail(client)
 	if err != nil {
 		log.Printf("[Warning] read job log on %s: %v", slot.Name, err)
 		return ""
 	}
-	return out
+	// 脚本可能把被清零的文件原样打进日志, 带 NUL 的正文发不上敲敲
+	return strings.ReplaceAll(strings.ToValidUTF8(out, "?"), "\x00", "")
 }
 
 /**
@@ -863,8 +893,17 @@ func jobFromDisk(region, diskID string, tags map[string]string) *job {
 			j.spec.Protect = value != "0"
 		case "irate":
 			j.spec.MaxInterruptionRate, _ = strconv.ParseFloat(value, 64)
+		case "os":
+			j.spec.OS = value
+		case "gpu":
+			j.spec.GPU = value == "true"
 		}
 	}
+	// 早先的 job 都是 Linux
+	if j.spec.OS == "" {
+		j.spec.OS = "linux"
+	}
+	j.hibernate = tags[jobHibernateTag] == "true"
 	for _, entry := range strings.Split(tags[jobAvoidTag], ",") {
 		instanceType, at, ok := strings.Cut(entry, "@")
 		if !ok {
