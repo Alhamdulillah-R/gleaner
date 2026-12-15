@@ -251,17 +251,17 @@ func (p *Provider) Regions(ctx context.Context) ([]string, error) {
  * Catalog 列出地域里所有可用区按量 spot 有货的机型, 带规格和中断率, 不带价格, 不含 GPU 机型。
  */
 func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
-	return p.catalog(ctx, region, false)
+	return p.catalog(ctx, region, false, *p.cfg.SpotDurationHours)
 }
 
 /**
- * CatalogWithGPU 和 Catalog 一样, 但也列出 GPU 机型。
+ * CatalogWithGPU 和 Catalog 一样, 但也列出 GPU 机型, 库存按给定的保护期小时数查。
  */
-func (p *Provider) CatalogWithGPU(ctx context.Context, region string) ([]cloud.Offering, error) {
-	return p.catalog(ctx, region, true)
+func (p *Provider) CatalogWithGPU(ctx context.Context, region string, spotDuration int) ([]cloud.Offering, error) {
+	return p.catalog(ctx, region, true, spotDuration)
 }
 
-func (p *Provider) catalog(ctx context.Context, region string, withGPU bool) ([]cloud.Offering, error) {
+func (p *Provider) catalog(ctx context.Context, region string, withGPU bool, spotDuration int) ([]cloud.Offering, error) {
 	client, err := p.ecs(region)
 	if err != nil {
 		return nil, err
@@ -275,7 +275,7 @@ func (p *Provider) catalog(ctx context.Context, region string, withGPU bool) ([]
 	if err != nil {
 		return nil, err
 	}
-	stocked, err := p.stockedTypes(ctx, client, region, *p.cfg.SpotDurationHours)
+	stocked, err := p.stockedTypes(ctx, client, region, spotDuration)
 	if err != nil {
 		return nil, err
 	}
@@ -321,6 +321,13 @@ func (p *Provider) catalog(ctx context.Context, region string, withGPU bool) ([]
  * SpotPrices 取一种机型在地域里各可用区最近三小时最新的 spot 成交价, 系统盘已知不合适的可用区去掉。
  */
 func (p *Provider) SpotPrices(ctx context.Context, region, instanceType string) ([]cloud.SpotPrice, error) {
+	return p.SpotPricesFor(ctx, region, instanceType, *p.cfg.SpotDurationHours)
+}
+
+/**
+ * SpotPricesFor 和 SpotPrices 一样, 但按给定的保护期小时数查价。
+ */
+func (p *Provider) SpotPricesFor(ctx context.Context, region, instanceType string, spotDuration int) ([]cloud.SpotPrice, error) {
 	client, err := p.ecs(region)
 	if err != nil {
 		return nil, err
@@ -330,7 +337,7 @@ func (p *Provider) SpotPrices(ctx context.Context, region, instanceType string) 
 		RegionId:     dara.String(region),
 		InstanceType: dara.String(instanceType),
 		NetworkType:  dara.String("vpc"),
-		SpotDuration: dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SpotDuration: dara.Int32(int32(spotDuration)),
 		StartTime:    dara.String(time.Now().UTC().Add(-3 * time.Hour).Format("2006-01-02T15:04:05Z")),
 	}, &dara.RuntimeOptions{})
 	if err != nil {

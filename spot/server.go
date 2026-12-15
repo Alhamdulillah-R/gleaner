@@ -23,6 +23,14 @@ type quoteInput struct {
 	Volume       bool    `json:"volume,omitempty" jsonschema:"only offerings that can attach a persistent volume"`
 	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows; windows prices include the license"`
 	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU, e.g. the cheap vGPU slices ecs.sgn7i-vws-* in ap-northeast-1c"`
+	Protect      *bool   `json:"protect,omitempty" jsonschema:"price with the 1 hour protection during which the cloud does not reclaim the slot, about 11-18% dearer; default true"`
+}
+
+/**
+ * protected 把没传的 protect 当成 true。
+ */
+func protected(protect *bool) bool {
+	return protect == nil || *protect
 }
 
 func (in quoteInput) request() QuoteRequest {
@@ -36,6 +44,7 @@ func (in quoteInput) request() QuoteRequest {
 		Volume:       in.Volume,
 		OS:           in.OS,
 		GPU:          in.GPU,
+		Protect:      protected(in.Protect),
 	}
 }
 
@@ -53,6 +62,7 @@ type newSlotInput struct {
 	Owner        string  `json:"owner,omitempty" jsonschema:"who opens the slot, only recorded as a tag"`
 	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows (Server 2022 with desktop; remote desktop as Administrator with the returned password through CONNECT <name>:3389, about 5 minutes to boot, 7-8 with a GPU)"`
 	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU; on windows the GRID driver is installed before the slot is returned"`
+	Protect      *bool   `json:"protect,omitempty" jsonschema:"1 hour protection after launch during which the cloud does not reclaim the slot (see protected_until), about 11-18% dearer; default true"`
 }
 
 func (in newSlotInput) request() CreateRequest {
@@ -66,6 +76,7 @@ func (in newSlotInput) request() CreateRequest {
 			Zone:         in.Zone,
 			OS:           in.OS,
 			GPU:          in.GPU,
+			Protect:      protected(in.Protect),
 		},
 		TTLMinutes: in.TTLMinutes,
 		Volume:     in.Volume,

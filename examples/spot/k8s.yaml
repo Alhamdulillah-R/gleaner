@@ -55,6 +55,9 @@ metadata:
 spec:
   selector:
     app: gleaner-spot
+  # 集群外 (比如 tailnet 上) 要连 REST 和 CONNECT 中转时, 填节点的 tailnet IP
+  # externalIPs:
+  #   - 100.x.y.z
   ports:
     - port: 17670
       targetPort: 17670

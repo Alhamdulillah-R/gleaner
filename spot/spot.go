@@ -29,6 +29,7 @@ const ownerTag = "gleaner-owner"
 const osTag = "gleaner-os"
 const gpuTag = "gleaner-gpu"
 const passwordTag = "gleaner-password"
+const protectTag = "gleaner-protect"
 
 // slot 的 sshd 同时听 22 和 443, claudius Pod 出口会断目标端口 22
 const sshPort = 443
@@ -88,6 +89,8 @@ type QuoteRequest struct {
 	OS string
 	// 只要带显卡的机型; 为 false 时不给显卡机型, 除非 InstanceType 点名
 	GPU bool
+	// 开机后 1 小时内不被回收, 贵一成多
+	Protect bool
 }
 
 /**
@@ -103,6 +106,7 @@ type Quote struct {
 	FamilyLevel  string  `json:"family_level"`
 	OS           string  `json:"os"`
 	GPU          string  `json:"gpu,omitempty"`
+	Protected    bool    `json:"protected"`
 	// spot 价加上镜像另收的授权费
 	PricePerHour     float64  `json:"price_per_hour"`
 	Currency         string   `json:"currency"`
@@ -144,6 +148,8 @@ type SlotView struct {
 	PricePerHour float64   `json:"price_per_hour"`
 	CreatedAt    time.Time `json:"created_at"`
 	ReleaseAt    time.Time `json:"release_at"`
+	// 保护期结束时间, 之前不会被回收; 不带保护期为空
+	ProtectedUntil time.Time `json:"protected_until,omitzero"`
 	// 云厂商已发出回收通知, 几分钟内会被收走
 	Reclaiming bool   `json:"reclaiming"`
 	Volume     string `json:"volume,omitempty"`
@@ -210,7 +216,8 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 	if err != nil {
 		return nil, err
 	}
-	offerings, err := s.catalog(ctx, region)
+	duration := spotDuration(req.Protect)
+	offerings, err := s.catalog(ctx, region, duration)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +286,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 
 	var quotes []Quote
 	for _, t := range types {
-		prices, err := s.spotPrices(ctx, region, t.InstanceType)
+		prices, err := s.spotPrices(ctx, region, t.InstanceType, duration)
 		if err != nil {
 			return nil, err
 		}
@@ -287,6 +294,13 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 		for _, off := range byType[t.InstanceType] {
 			idx := slices.IndexFunc(prices, func(p cloud.SpotPrice) bool { return p.Zone == off.Zone })
 			if idx < 0 {
+				continue
+			}
+			ok, err := s.cloud.SystemDiskSupported(ctx, region, off.Zone, off.InstanceType)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				continue
 			}
 			if req.Volume {
@@ -300,7 +314,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 			}
 			license := 0.0
 			if osName == "windows" {
-				price, ok, err := s.license(ctx, region, off.Zone, off.InstanceType, image)
+				price, ok, err := s.license(ctx, region, off.Zone, off.InstanceType, image, duration)
 				if err != nil {
 					return nil, err
 				}
@@ -320,6 +334,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 				FamilyLevel:      off.FamilyLevel,
 				OS:               osName,
 				GPU:              off.GPU,
+				Protected:        req.Protect,
 				PricePerHour:     prices[idx].PricePerHour + license,
 				Currency:         prices[idx].Currency,
 				InterruptionRate: off.InterruptionRate,
@@ -344,32 +359,43 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 }
 
 /**
- * catalog 返回地域里在售的 spot 机型, 缓存 10 分钟。
+ * spotDuration 把 protect 换成阿里云的保护期小时数。
  */
-func (s *Service) catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
+func spotDuration(protect bool) int {
+	if protect {
+		return 1
+	}
+	return 0
+}
+
+/**
+ * catalog 返回地域里在售的 spot 机型, 带不带保护期的库存分开, 缓存 10 分钟。
+ */
+func (s *Service) catalog(ctx context.Context, region string, duration int) ([]cloud.Offering, error) {
+	key := region + "/" + strconv.Itoa(duration)
 	s.mu.Lock()
-	cached, ok := s.catalogs[region]
+	cached, ok := s.catalogs[key]
 	s.mu.Unlock()
 	if ok && time.Since(cached.at) < 10*time.Minute {
 		return cached.offerings, nil
 	}
 
-	offerings, err := s.cloud.CatalogWithGPU(ctx, region)
+	offerings, err := s.cloud.CatalogWithGPU(ctx, region, duration)
 	if err != nil {
 		return nil, err
 	}
 
 	s.mu.Lock()
-	s.catalogs[region] = cachedCatalog{offerings: offerings, at: time.Now()}
+	s.catalogs[key] = cachedCatalog{offerings: offerings, at: time.Now()}
 	s.mu.Unlock()
 	return offerings, nil
 }
 
 /**
- * spotPrices 返回一种机型各可用区的 spot 价, 缓存 2 分钟。
+ * spotPrices 返回一种机型各可用区的 spot 价, 带不带保护期分开, 缓存 2 分钟。
  */
-func (s *Service) spotPrices(ctx context.Context, region, instanceType string) ([]cloud.SpotPrice, error) {
-	key := region + "/" + instanceType
+func (s *Service) spotPrices(ctx context.Context, region, instanceType string, duration int) ([]cloud.SpotPrice, error) {
+	key := region + "/" + instanceType + "/" + strconv.Itoa(duration)
 	s.mu.Lock()
 	cached, ok := s.prices[key]
 	s.mu.Unlock()
@@ -377,7 +403,7 @@ func (s *Service) spotPrices(ctx context.Context, region, instanceType string) (
 		return cached.prices, nil
 	}
 
-	prices, err := s.cloud.SpotPrices(ctx, region, instanceType)
+	prices, err := s.cloud.SpotPricesFor(ctx, region, instanceType, duration)
 	if err != nil {
 		return nil, err
 	}
@@ -427,8 +453,8 @@ func (s *Service) osImage(ctx context.Context, region, osName string) (string, s
 /**
  * license 返回镜像在机型上每小时另收的授权费, 查到的一直缓存; 机型在这个可用区开不了时 ok 为 false。
  */
-func (s *Service) license(ctx context.Context, region, zone, instanceType, image string) (float64, bool, error) {
-	key := region + "/" + instanceType + "/" + image
+func (s *Service) license(ctx context.Context, region, zone, instanceType, image string, duration int) (float64, bool, error) {
+	key := region + "/" + instanceType + "/" + image + "/" + strconv.Itoa(duration)
 	s.mu.Lock()
 	cached, ok := s.licenses[key]
 	s.mu.Unlock()
@@ -436,7 +462,7 @@ func (s *Service) license(ctx context.Context, region, zone, instanceType, image
 		return cached, true, nil
 	}
 
-	price, ok, err := s.cloud.ImagePrice(ctx, region, zone, instanceType, image)
+	price, ok, err := s.cloud.ImagePrice(ctx, region, zone, instanceType, image, duration)
 	if err != nil || !ok {
 		return 0, ok, err
 	}
@@ -493,6 +519,9 @@ func toView(slot alicloud.Slot) SlotView {
 		Owner:        slot.Tags[ownerTag],
 		OS:           "linux",
 		GPU:          slot.Tags[gpuTag],
+	}
+	if slot.Tags[protectTag] == "1" {
+		view.ProtectedUntil = slot.CreatedAt.Add(time.Hour)
 	}
 	if slot.Tags[osTag] == "windows" {
 		view.OS = "windows"
@@ -576,10 +605,11 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 	}
 
 	tags := map[string]string{
-		kindTag:  "slot",
-		slotTag:  name,
-		priceTag: strconv.FormatFloat(quote.PricePerHour, 'f', -1, 64),
-		osTag:    osName,
+		kindTag:    "slot",
+		slotTag:    name,
+		priceTag:   strconv.FormatFloat(quote.PricePerHour, 'f', -1, 64),
+		osTag:      osName,
+		protectTag: strconv.Itoa(spotDuration(quote.Protected)),
 	}
 	if req.Volume != "" {
 		tags[volumeTag] = req.Volume
@@ -600,6 +630,8 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 		BandwidthMbps: s.cfg.BandwidthMbps,
 		ReleaseAt:     time.Now().Add(time.Duration(ttl) * time.Minute),
 		Tags:          tags,
+
+		SpotDurationHours: spotDuration(quote.Protected),
 	}
 
 	// Windows 不走 UserData, 跑起来以后用云助手装 sshd 和显卡驱动

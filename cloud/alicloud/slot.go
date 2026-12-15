@@ -34,6 +34,8 @@ type SlotSpec struct {
 	Tags          map[string]string
 	// 管理员密码, Windows 远程桌面用; 空表示不设
 	Password string
+	// spot 保护期小时数, 0 或 1
+	SpotDurationHours int
 }
 
 /**
@@ -111,6 +113,18 @@ func (p *Provider) ImageFromFamily(ctx context.Context, region, family string) (
 		return "", fmt.Errorf("alicloud: image family %s has no image in %s", family, region)
 	}
 	return dara.StringValue(resp.Body.Image.ImageId), nil
+}
+
+/**
+ * SystemDiskSupported 判断机型在这个可用区开 spot 时支不支持配置里的某种系统盘。
+ */
+func (p *Provider) SystemDiskSupported(ctx context.Context, region, zone, instanceType string) (bool, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return false, err
+	}
+	_, found, err := p.diskCategory(ctx, client, region, zone, instanceType, true)
+	return found, err
 }
 
 /**
@@ -223,7 +237,7 @@ func (p *Provider) LaunchSlot(ctx context.Context, spec SlotSpec) (string, error
 		Amount:                   dara.Int32(1),
 		ClientToken:              dara.String(rand.Text()),
 		SpotStrategy:             dara.String("SpotAsPriceGo"),
-		SpotDuration:             dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SpotDuration:             dara.Int32(int32(spec.SpotDurationHours)),
 		SpotInterruptionBehavior: dara.String("Terminate"),
 	}
 	if spec.Password != "" {
@@ -336,7 +350,7 @@ func (p *Provider) AllowFrom(ctx context.Context, region string, ports []int, ci
 /**
  * ImagePrice 返回镜像在这个机型上每小时另收的费用, 比如 Windows 授权费, 免费镜像为 0; 机型在这个可用区开不了时 ok 为 false。
  */
-func (p *Provider) ImagePrice(ctx context.Context, region, zone, instanceType, imageID string) (float64, bool, error) {
+func (p *Provider) ImagePrice(ctx context.Context, region, zone, instanceType, imageID string, spotDuration int) (float64, bool, error) {
 	client, err := p.ecs(region)
 	if err != nil {
 		return 0, false, err
@@ -354,7 +368,7 @@ func (p *Provider) ImagePrice(ctx context.Context, region, zone, instanceType, i
 		InstanceType: dara.String(instanceType),
 		ImageId:      dara.String(imageID),
 		SpotStrategy: dara.String("SpotAsPriceGo"),
-		SpotDuration: dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SpotDuration: dara.Int32(int32(spotDuration)),
 		SystemDisk: &ecs.DescribePriceRequestSystemDisk{
 			Category: dara.String(category),
 		},
