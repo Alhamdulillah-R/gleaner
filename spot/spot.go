@@ -900,6 +900,19 @@ echo "UUID=$(blkid -s UUID -o value "$dev") /work ext4 defaults,nofail 0 2" >> /
 `, serial, diskID)
 	}
 
+	// 自动升级会占着 dpkg 锁让调用方的 apt 失败; 调用方自己 apt 升级了库时 needrestart 也会重启 job 的看门狗, 把 run.sh 从头再起一遍
+	b.WriteString(`cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Unattended-Upgrade "0";
+EOF
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+mkdir -p /etc/needrestart/conf.d
+cat > /etc/needrestart/conf.d/10-gleaner.conf <<'EOF'
+$nrconf{override_rc}{qr(^gleaner-job)} = 0;
+EOF
+
+`)
+
 	b.WriteString(`cat > /etc/ssh/sshd_config.d/10-gleaner.conf <<'EOF'
 Port 22
 Port 443

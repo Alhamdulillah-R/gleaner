@@ -833,7 +833,8 @@ dir=/work/.gleaner
 cd /work
 printf '\n== %s %s\n' "$(hostname)" "$(date -u +%FT%TZ)" >> $dir/run.log
 echo "running $(date +%s)" > $dir/status
-setsid bash $dir/run.sh >> $dir/run.log 2>&1 < /dev/null &
+# 后台起的命令 SIGINT/SIGQUIT 被 bash 设成忽略, SIGPIPE 被 systemd 设成忽略, 会一路继承到 make; 恢复默认, checkpoint.sh 才打断得了
+env --default-signal setsid bash $dir/run.sh >> $dir/run.log 2>&1 < /dev/null &
 pid=$!
 
 reason=""
