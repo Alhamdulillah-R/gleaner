@@ -532,10 +532,6 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, erro
 	}
 	req.Region = region
 
-	if req.OS == "windows" && req.Volume != "" {
-		return SlotView{}, errors.New("windows slots do not take a volume yet")
-	}
-
 	ttl := req.TTLMinutes
 	if ttl == 0 {
 		ttl = s.cfg.DefaultTTLMinutes
@@ -613,7 +609,7 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 		spec.Password = "Gl-" + strings.ToLower(rand.Text()[:8]) + rand.Text()[:8] + "9"
 		spec.SystemDiskGiB = 60
 		tags[passwordTag] = spec.Password
-		setup = windowsSetup(keys, quote)
+		setup = windowsSetup(keys, quote, diskID)
 	} else {
 		spec.UserData = bootScript(keys, diskID)
 	}
@@ -768,7 +764,7 @@ func (s *Service) Extend(ctx context.Context, name string, ttl int) (SlotView, e
 }
 
 /**
- * Drop 释放 slot, 挂着的持久盘留下。
+ * Drop 释放 slot, 挂着的持久盘留下, 等它卸下来才返回, 好让调用方马上拿它开下一台。
  */
 func (s *Service) Drop(ctx context.Context, name string) error {
 	slot, err := s.find(ctx, name)
@@ -776,12 +772,50 @@ func (s *Service) Drop(ctx context.Context, name string) error {
 		return err
 	}
 
+	// 强制释放等于拔电, 盘上还在缓存里的写入会丢, 先刷盘; 机器已经卡死时刷不了也照样删
+	volume := slot.Tags[volumeTag]
+	if volume != "" {
+		err = s.flushVolume(ctx, slot)
+		if err != nil {
+			log.Printf("[Warning] slot %s: flush volume %s before drop: %v", name, volume, err)
+		}
+	}
+
 	err = s.cloud.DeleteSlot(ctx, slot.Region, slot.ID)
 	if err != nil {
 		return err
 	}
 	log.Printf("[Info] slot %s (%s) dropped", name, slot.ID)
+
+	if volume == "" {
+		return nil
+	}
+	disks, err := s.cloud.ListDisks(ctx, slot.Region, map[string]string{kindTag: "volume", volumeTag: volume}, nil)
+	if err != nil {
+		return err
+	}
+	for _, disk := range disks {
+		err = s.waitDisk(ctx, slot.Region, disk.ID, "Available")
+		if err != nil {
+			return fmt.Errorf("volume %s after dropping %s: %w", volume, name, err)
+		}
+	}
 	return nil
+}
+
+/**
+ * flushVolume 用云助手让 slot 把持久盘的写缓存落盘。
+ */
+func (s *Service) flushVolume(ctx context.Context, slot alicloud.Slot) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	if slot.Tags[osTag] == "windows" {
+		_, err := s.cloud.RunPowerShell(ctx, slot.Region, slot.ID, "Write-VolumeCache -DriveLetter W")
+		return err
+	}
+	_, err := s.cloud.RunScript(ctx, slot.Region, slot.ID, "sync")
+	return err
 }
 
 /**
@@ -798,11 +832,7 @@ func bootScript(keys []string, diskID string) string {
 	b.WriteString("EOF\nchmod 600 /root/.ssh/authorized_keys\n\n")
 
 	if diskID != "" {
-		// 云盘的 virtio / nvme 序列号是盘 ID 去掉 d- 前缀, 最长 20 个字符
-		serial := strings.TrimPrefix(diskID, "d-")
-		if len(serial) > 20 {
-			serial = serial[:20]
-		}
+		serial := diskSerial(diskID)
 		fmt.Fprintf(&b, `dev=""
 for i in $(seq 900); do
   dev=$(ls /dev/disk/by-id/ 2>/dev/null | grep -- '%s' | grep -v -- '-part' | head -n1 || true)
@@ -835,9 +865,20 @@ fi
 }
 
 /**
- * windowsSetup 是 Windows slot 跑起来后用云助手执行的 PowerShell: 装 sshd 听 22 和 443、放公钥, 带显卡时装 GRID 驱动。
+ * diskSerial 是云盘在系统里看到的序列号: 盘 ID 去掉 d- 前缀, 最长 20 个字符。
  */
-func windowsSetup(keys []string, quote Quote) string {
+func diskSerial(diskID string) string {
+	serial := strings.TrimPrefix(diskID, "d-")
+	if len(serial) > 20 {
+		serial = serial[:20]
+	}
+	return serial
+}
+
+/**
+ * windowsSetup 是 Windows slot 跑起来后用云助手执行的 PowerShell: 装 sshd 听 22 和 443、放公钥, 有持久盘就挂到 W:, 带显卡时装 GRID 驱动。
+ */
+func windowsSetup(keys []string, quote Quote, diskID string) string {
 	var b strings.Builder
 	b.WriteString(`$ErrorActionPreference = 'Stop'
 $cap = Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
@@ -867,6 +908,29 @@ New-NetFirewallRule -Name gleaner-ssh -DisplayName 'gleaner ssh' -Direction Inbo
 Start-Service sshd
 'sshd ready'
 `)
+
+	if diskID != "" {
+		fmt.Fprintf(&b, `
+$disk = $null
+for ($i = 0; $i -lt 300 -and -not $disk; $i++) {
+  $disk = Get-Disk | Where-Object { $_.SerialNumber -and $_.SerialNumber.Trim() -eq '%[1]s' }
+  if (-not $disk) { Start-Sleep 1 }
+}
+if (-not $disk) { throw 'volume %[2]s never showed up' }
+# 新挂的盘按 SAN 策略可能是脱机只读的
+if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
+if ($disk.IsReadOnly) { Set-Disk -Number $disk.Number -IsReadOnly $false }
+if ($disk.PartitionStyle -eq 'RAW') {
+  Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+  New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter W | Format-Volume -FileSystem NTFS -NewFileSystemLabel work -Confirm:$false | Out-Null
+  'volume formatted on W:'
+} else {
+  $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
+  if ($part.DriveLetter -ne 'W') { Set-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -NewDriveLetter W }
+  'volume reused on W:'
+}
+`, diskSerial(diskID), diskID)
+	}
 
 	if quote.GPU != "" {
 		// vws 系列 (vGPU 切片) 和整卡机型用的是两个不同的驱动插件

@@ -22,9 +22,11 @@ type VolumeView struct {
 	// attached 挂在 slot 上, idle 闲置的云盘, hibernating 正在转快照, hibernated 只剩快照, moving 快照正在复制到 moving_to
 	State    string `json:"state"`
 	MovingTo string `json:"moving_to,omitempty"`
-	Zone     string `json:"zone,omitempty"`
-	SizeGiB  int    `json:"size_gib"`
-	DiskID   string `json:"disk_id,omitempty"`
+	// 格式化它的系统: linux 是 ext4 挂在 /work, windows 是 NTFS 挂在 W:, 只能挂回同一种系统
+	OS      string `json:"os"`
+	Zone    string `json:"zone,omitempty"`
+	SizeGiB int    `json:"size_gib"`
+	DiskID  string `json:"disk_id,omitempty"`
 	// 当前挂着它的 slot 实例
 	InstanceID string `json:"instance_id,omitempty"`
 	SnapshotID string `json:"snapshot_id,omitempty"`
@@ -145,10 +147,29 @@ func (v *volume) latestSnapshot() (alicloud.Snapshot, bool) {
 }
 
 /**
+ * os 返回格式化这块盘的系统, 早于 Windows 支持建的盘没有 tag, 都是 linux。
+ */
+func (v *volume) os() string {
+	tags := map[string]string{}
+	if len(v.disks) > 0 {
+		tags = v.disks[0].Tags
+	} else if len(v.snapshots) > 0 {
+		tags = v.snapshots[0].Tags
+	} else if v.moving != nil {
+		tags = v.moving.Tags
+	}
+
+	if tags[osTag] == "windows" {
+		return "windows"
+	}
+	return "linux"
+}
+
+/**
  * view 算出持久盘当前的状态。
  */
 func (s *Service) view(v *volume) VolumeView {
-	view := VolumeView{Name: v.name, Region: v.region}
+	view := VolumeView{Name: v.name, Region: v.region, OS: v.os()}
 
 	if v.moving != nil {
 		view.State = "moving"
@@ -232,6 +253,13 @@ func (s *Service) prepareVolume(ctx context.Context, name string, req CreateRequ
 	if exists && v.region != req.Region {
 		return Quote{}, "", fmt.Errorf("volume %s lives in %s, not %s", req.Volume, v.region, req.Region)
 	}
+	osName := req.OS
+	if osName == "" {
+		osName = "linux"
+	}
+	if exists && v.os() != osName {
+		return Quote{}, "", fmt.Errorf("volume %s was formatted by %s, open it with os=%s", req.Volume, v.os(), v.os())
+	}
 
 	// 云盘还在: 只能开在它的可用区
 	if exists && len(v.disks) > 0 {
@@ -272,7 +300,7 @@ func (s *Service) prepareVolume(ctx context.Context, name string, req CreateRequ
 	}
 	quote := quotes[0]
 
-	tags := map[string]string{kindTag: "volume", volumeTag: req.Volume}
+	tags := map[string]string{kindTag: "volume", volumeTag: req.Volume, osTag: osName}
 	diskID, err := s.cloud.CreateDisk(ctx, req.Region, quote.Zone, s.cfg.VolumeCategory, size, snapshotID, req.Volume, tags)
 	if err != nil {
 		return Quote{}, "", err
@@ -455,7 +483,7 @@ func (s *Service) stepHibernate(ctx context.Context, v *volume, force bool) erro
 	}
 
 	if current == nil {
-		id, err := s.cloud.CreateSnapshot(ctx, v.region, disk.ID, v.name, map[string]string{kindTag: "volume", volumeTag: v.name})
+		id, err := s.cloud.CreateSnapshot(ctx, v.region, disk.ID, v.name, map[string]string{kindTag: "volume", volumeTag: v.name, osTag: v.os()})
 		if err != nil {
 			return err
 		}
@@ -523,7 +551,7 @@ func (s *Service) MoveVolume(ctx context.Context, name, region string) (VolumeVi
 		return VolumeView{}, fmt.Errorf("volume %s has no finished snapshot", name)
 	}
 
-	id, err := s.cloud.CopySnapshot(ctx, v.region, snap.ID, region, name, map[string]string{kindTag: "volume-move", volumeTag: name})
+	id, err := s.cloud.CopySnapshot(ctx, v.region, snap.ID, region, name, map[string]string{kindTag: "volume-move", volumeTag: name, osTag: v.os()})
 	if err != nil {
 		return VolumeView{}, err
 	}
