@@ -21,6 +21,8 @@ type quoteInput struct {
 	InstanceType string  `json:"instance_type,omitempty" jsonschema:"exact instance type, e.g. ecs.c7.2xlarge"`
 	Zone         string  `json:"zone,omitempty" jsonschema:"zone id, e.g. ap-northeast-1c; use it to avoid a zone whose spot capacity keeps getting reclaimed"`
 	Volume       bool    `json:"volume,omitempty" jsonschema:"only offerings that can attach a persistent volume"`
+	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows; windows prices include the license"`
+	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU, e.g. the cheap vGPU slices ecs.sgn7i-vws-* in ap-northeast-1c"`
 }
 
 func (in quoteInput) request() QuoteRequest {
@@ -32,6 +34,8 @@ func (in quoteInput) request() QuoteRequest {
 		InstanceType: in.InstanceType,
 		Zone:         in.Zone,
 		Volume:       in.Volume,
+		OS:           in.OS,
+		GPU:          in.GPU,
 	}
 }
 
@@ -47,6 +51,8 @@ type newSlotInput struct {
 	VolumeGiB    int     `json:"volume_gib,omitempty" jsonschema:"size of the volume when it has to be created, at least 20"`
 	SSHPublicKey string  `json:"ssh_public_key,omitempty" jsonschema:"extra public key for root besides the configured ones"`
 	Owner        string  `json:"owner,omitempty" jsonschema:"who opens the slot, only recorded as a tag"`
+	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows (Server 2022 with desktop; remote desktop as Administrator with the returned password through CONNECT <name>:3389, about 5 minutes to boot, 7-8 with a GPU)"`
+	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU; on windows the GRID driver is installed before the slot is returned"`
 }
 
 func (in newSlotInput) request() CreateRequest {
@@ -58,6 +64,8 @@ func (in newSlotInput) request() CreateRequest {
 			Arch:         in.Arch,
 			InstanceType: in.InstanceType,
 			Zone:         in.Zone,
+			OS:           in.OS,
+			GPU:          in.GPU,
 		},
 		TTLMinutes: in.TTLMinutes,
 		Volume:     in.Volume,

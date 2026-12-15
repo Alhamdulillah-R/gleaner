@@ -275,10 +275,17 @@ func (p *Provider) waitCloudAssistant(ctx context.Context, client *ecs.Client, r
  * runScript 用云助手以 root 跑一段 shell, 返回输出; 退出码非 0 时 error 带上输出尾部。
  */
 func (p *Provider) runScript(ctx context.Context, client *ecs.Client, region, id, script string) (string, error) {
+	return p.runCommand(ctx, client, region, id, "RunShellScript", script)
+}
+
+/**
+ * runCommand 用云助手跑一段 RunShellScript / RunPowerShellScript, 等它结束。
+ */
+func (p *Provider) runCommand(ctx context.Context, client *ecs.Client, region, id, commandType, script string) (string, error) {
 	resp, err := client.RunCommandWithContext(ctx, &ecs.RunCommandRequest{
 		RegionId:        dara.String(region),
 		InstanceId:      dara.StringSlice([]string{id}),
-		Type:            dara.String("RunShellScript"),
+		Type:            dara.String(commandType),
 		CommandContent:  dara.String(base64.StdEncoding.EncodeToString([]byte(script))),
 		ContentEncoding: dara.String("Base64"),
 		Timeout:         dara.Int64(3600),

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	ecs "github.com/alibabacloud-go/ecs-20140526/v7/client"
@@ -31,6 +32,8 @@ type SlotSpec struct {
 	BandwidthMbps int
 	ReleaseAt     time.Time
 	Tags          map[string]string
+	// 管理员密码, Windows 远程桌面用; 空表示不设
+	Password string
 }
 
 /**
@@ -223,6 +226,9 @@ func (p *Provider) LaunchSlot(ctx context.Context, spec SlotSpec) (string, error
 		SpotDuration:             dara.Int32(int32(*p.cfg.SpotDurationHours)),
 		SpotInterruptionBehavior: dara.String("Terminate"),
 	}
+	if spec.Password != "" {
+		req.Password = dara.String(spec.Password)
+	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Tags)) {
 		req.Tag = append(req.Tag, &ecs.RunInstancesRequestTag{
 			Key:   dara.String(k),
@@ -231,6 +237,142 @@ func (p *Provider) LaunchSlot(ctx context.Context, spec SlotSpec) (string, error
 	}
 
 	return p.runInstance(ctx, spec.Region, req)
+}
+
+/**
+ * RunPowerShell 等云助手上线后在实例上跑一段 PowerShell, 返回输出。
+ */
+func (p *Provider) RunPowerShell(ctx context.Context, region, id, script string) (string, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return "", err
+	}
+
+	err = p.waitCloudAssistant(ctx, client, region, id)
+	if err != nil {
+		return "", err
+	}
+	return p.runCommand(ctx, client, region, id, "RunPowerShellScript", script)
+}
+
+/**
+ * RebootSlot 重启实例。
+ */
+func (p *Provider) RebootSlot(ctx context.Context, region, id string) error {
+	client, err := p.ecs(region)
+	if err != nil {
+		return err
+	}
+
+	_, err = client.RebootInstanceWithContext(ctx, &ecs.RebootInstanceRequest{
+		InstanceId: dara.String(id),
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return fmt.Errorf("alicloud: RebootInstance %s: %w", id, err)
+	}
+	return nil
+}
+
+/**
+ * AllowFrom 在地域的安全组里给 cidrs 放开 TCP ports, 已有的规则不重复加。
+ */
+func (p *Provider) AllowFrom(ctx context.Context, region string, ports []int, cidrs []string) error {
+	net, err := p.network(ctx, region)
+	if err != nil {
+		return err
+	}
+	client, err := p.ecs(region)
+	if err != nil {
+		return err
+	}
+
+	resp, err := client.DescribeSecurityGroupAttributeWithContext(ctx, &ecs.DescribeSecurityGroupAttributeRequest{
+		RegionId:        dara.String(region),
+		SecurityGroupId: dara.String(net.securityGroupID),
+		Direction:       dara.String("ingress"),
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return fmt.Errorf("alicloud: DescribeSecurityGroupAttribute %s: %w", net.securityGroupID, err)
+	}
+
+	have := map[string]bool{}
+	if resp.Body.Permissions != nil {
+		for _, perm := range resp.Body.Permissions.Permission {
+			key := strings.ToLower(dara.StringValue(perm.IpProtocol)) + " " + dara.StringValue(perm.PortRange) + " " + dara.StringValue(perm.SourceCidrIp)
+			have[key] = true
+		}
+	}
+
+	var missing []*ecs.AuthorizeSecurityGroupRequestPermissions
+	for _, port := range ports {
+		portRange := fmt.Sprintf("%d/%d", port, port)
+		for _, cidr := range cidrs {
+			if have["tcp "+portRange+" "+cidr] {
+				continue
+			}
+			missing = append(missing, &ecs.AuthorizeSecurityGroupRequestPermissions{
+				IpProtocol:   dara.String("tcp"),
+				PortRange:    dara.String(portRange),
+				SourceCidrIp: dara.String(cidr),
+				Description:  dara.String("gleaner relay"),
+			})
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	_, err = client.AuthorizeSecurityGroupWithContext(ctx, &ecs.AuthorizeSecurityGroupRequest{
+		RegionId:        dara.String(region),
+		SecurityGroupId: dara.String(net.securityGroupID),
+		Permissions:     missing,
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return fmt.Errorf("alicloud: AuthorizeSecurityGroup %s: %w", net.securityGroupID, err)
+	}
+	return nil
+}
+
+/**
+ * ImagePrice 返回镜像在这个机型上每小时另收的费用, 比如 Windows 授权费, 免费镜像为 0; 机型在这个可用区开不了时 ok 为 false。
+ */
+func (p *Provider) ImagePrice(ctx context.Context, region, zone, instanceType, imageID string) (float64, bool, error) {
+	client, err := p.ecs(region)
+	if err != nil {
+		return 0, false, err
+	}
+	// 不传系统盘时按默认的高效云盘询价, 很多新机型不支持会直接报错
+	category, found, err := p.diskCategory(ctx, client, region, zone, instanceType, true)
+	if err != nil || !found {
+		return 0, false, err
+	}
+
+	resp, err := client.DescribePriceWithContext(ctx, &ecs.DescribePriceRequest{
+		RegionId:     dara.String(region),
+		ZoneId:       dara.String(zone),
+		ResourceType: dara.String("instance"),
+		InstanceType: dara.String(instanceType),
+		ImageId:      dara.String(imageID),
+		SpotStrategy: dara.String("SpotAsPriceGo"),
+		SpotDuration: dara.Int32(int32(*p.cfg.SpotDurationHours)),
+		SystemDisk: &ecs.DescribePriceRequestSystemDisk{
+			Category: dara.String(category),
+		},
+	}, &dara.RuntimeOptions{})
+	if err != nil {
+		return 0, false, fmt.Errorf("alicloud: DescribePrice %s %s: %w", instanceType, imageID, err)
+	}
+
+	info := resp.Body.PriceInfo
+	if info == nil || info.Price == nil || info.Price.DetailInfos == nil {
+		return 0, true, nil
+	}
+	for _, d := range info.Price.DetailInfos.DetailInfo {
+		if dara.StringValue(d.Resource) == "image" {
+			return toFloat64(dara.Float32Value(d.TradePrice)), true, nil
+		}
+	}
+	return 0, true, nil
 }
 
 /**

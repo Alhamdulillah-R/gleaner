@@ -26,9 +26,15 @@ const slotTag = "gleaner-slot"
 const volumeTag = "gleaner-volume"
 const priceTag = "gleaner-price"
 const ownerTag = "gleaner-owner"
+const osTag = "gleaner-os"
+const gpuTag = "gleaner-gpu"
+const passwordTag = "gleaner-password"
 
 // slot 的 sshd 同时听 22 和 443, claudius Pod 出口会断目标端口 22
 const sshPort = 443
+
+// Windows 远程桌面, 只对 relay_cidrs 开
+const rdpPort = 3389
 
 // ==========================================================================
 
@@ -42,10 +48,12 @@ type Service struct {
 	// 检查上限和开机要串行, 不然两个并发请求会一起越过上限
 	launchMu sync.Mutex
 
-	mu          sync.Mutex
-	catalogs    map[string]cachedCatalog
-	prices      map[string]cachedPrices
-	images      map[string]cachedImage
+	mu       sync.Mutex
+	catalogs map[string]cachedCatalog
+	prices   map[string]cachedPrices
+	images   map[string]cachedImage
+	// 地域/机型/镜像 -> 镜像每小时另收的费用 (Windows 授权)
+	licenses    map[string]float64
 	volumeLocks map[string]*sync.Mutex
 }
 
@@ -76,19 +84,26 @@ type QuoteRequest struct {
 	Zone         string
 	// 要挂持久盘, 只要支持 volume_category 的机型
 	Volume bool
+	// linux (默认) 或 windows
+	OS string
+	// 只要带显卡的机型; 为 false 时不给显卡机型, 除非 InstanceType 点名
+	GPU bool
 }
 
 /**
  * Quote 是一种机型在一个可用区的当前 spot 报价。
  */
 type Quote struct {
-	Region           string   `json:"region"`
-	Zone             string   `json:"zone"`
-	InstanceType     string   `json:"instance_type"`
-	CPU              int      `json:"cpu"`
-	MemoryGiB        float64  `json:"memory_gib"`
-	Arch             string   `json:"arch"`
-	FamilyLevel      string   `json:"family_level"`
+	Region       string  `json:"region"`
+	Zone         string  `json:"zone"`
+	InstanceType string  `json:"instance_type"`
+	CPU          int     `json:"cpu"`
+	MemoryGiB    float64 `json:"memory_gib"`
+	Arch         string  `json:"arch"`
+	FamilyLevel  string  `json:"family_level"`
+	OS           string  `json:"os"`
+	GPU          string  `json:"gpu,omitempty"`
+	// spot 价加上镜像另收的授权费
 	PricePerHour     float64  `json:"price_per_hour"`
 	Currency         string   `json:"currency"`
 	InterruptionRate *float64 `json:"interruption_rate,omitempty"`
@@ -133,6 +148,11 @@ type SlotView struct {
 	Reclaiming bool   `json:"reclaiming"`
 	Volume     string `json:"volume,omitempty"`
 	Owner      string `json:"owner,omitempty"`
+	OS         string `json:"os"`
+	GPU        string `json:"gpu,omitempty"`
+	// Windows 远程桌面: 用户 Administrator, 经 CONNECT <name>:3389 中转连
+	RDPPort  int    `json:"rdp_port,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 /**
@@ -149,6 +169,12 @@ func New(ctx context.Context, cfg *Config) (*Service, error) {
 		if err != nil {
 			return nil, fmt.Errorf("spot: network of %s: %w", region, err)
 		}
+		if cfg.WindowsImageFamily != "" {
+			err = provider.AllowFrom(ctx, region, []int{rdpPort}, cfg.RelayCIDRs)
+			if err != nil {
+				return nil, fmt.Errorf("spot: remote desktop rule of %s: %w", region, err)
+			}
+		}
 	}
 
 	s := &Service{
@@ -157,6 +183,7 @@ func New(ctx context.Context, cfg *Config) (*Service, error) {
 		catalogs:    map[string]cachedCatalog{},
 		prices:      map[string]cachedPrices{},
 		images:      map[string]cachedImage{},
+		licenses:    map[string]float64{},
 		volumeLocks: map[string]*sync.Mutex{},
 	}
 	return s, nil
@@ -188,9 +215,23 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 		return nil, err
 	}
 
+	osName, image, err := s.osImage(ctx, region, req.OS)
+	if err != nil {
+		return nil, err
+	}
+
 	arch := req.Arch
 	if arch == "" {
 		arch = "amd64"
+	}
+	if osName == "windows" && arch != "amd64" {
+		return nil, errors.New("windows slots are amd64 only")
+	}
+
+	// 1G 以下的机型开机后很快就没了响应, Windows 带桌面 4G 以下太卡, 点名要才给
+	minMemory := 1.0
+	if osName == "windows" {
+		minMemory = 4
 	}
 
 	// 先按规格筛, 同一机型的多个可用区放在一起
@@ -205,8 +246,10 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 		if req.InstanceType != "" && off.InstanceType != req.InstanceType {
 			continue
 		}
-		// 1G 以下的机型开机后很快就没了响应, 点名要才给
-		if req.InstanceType == "" && off.MemoryGiB < 1 {
+		if req.InstanceType == "" && off.MemoryGiB < minMemory {
+			continue
+		}
+		if req.InstanceType == "" && (off.GPU != "") != req.GPU {
 			continue
 		}
 		if req.Zone != "" && off.Zone != req.Zone {
@@ -255,6 +298,17 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 					continue
 				}
 			}
+			license := 0.0
+			if osName == "windows" {
+				price, ok, err := s.license(ctx, region, off.Zone, off.InstanceType, image)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+				license = price
+			}
 
 			quotes = append(quotes, Quote{
 				Region:           region,
@@ -264,7 +318,9 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 				MemoryGiB:        off.MemoryGiB,
 				Arch:             off.Arch,
 				FamilyLevel:      off.FamilyLevel,
-				PricePerHour:     prices[idx].PricePerHour,
+				OS:               osName,
+				GPU:              off.GPU,
+				PricePerHour:     prices[idx].PricePerHour + license,
 				Currency:         prices[idx].Currency,
 				InterruptionRate: off.InterruptionRate,
 			})
@@ -298,7 +354,7 @@ func (s *Service) catalog(ctx context.Context, region string) ([]cloud.Offering,
 		return cached.offerings, nil
 	}
 
-	offerings, err := s.cloud.Catalog(ctx, region)
+	offerings, err := s.cloud.CatalogWithGPU(ctx, region)
 	if err != nil {
 		return nil, err
 	}
@@ -333,25 +389,62 @@ func (s *Service) spotPrices(ctx context.Context, region, instanceType string) (
 }
 
 /**
- * image 返回地域里镜像族的最新镜像, 缓存一天。
+ * osImage 校验系统 (空串当 linux), 返回地域里对应镜像族的最新镜像, 缓存一天。
  */
-func (s *Service) image(ctx context.Context, region string) (string, error) {
+func (s *Service) osImage(ctx context.Context, region, osName string) (string, string, error) {
+	family := s.cfg.ImageFamily
+	switch osName {
+	case "", "linux":
+		osName = "linux"
+	case "windows":
+		if s.cfg.WindowsImageFamily == "" {
+			return "", "", errors.New("windows slots are not enabled, set windows_image_family in the config")
+		}
+		family = s.cfg.WindowsImageFamily
+	default:
+		return "", "", fmt.Errorf("os must be linux or windows, got %q", osName)
+	}
+
+	key := region + "/" + osName
 	s.mu.Lock()
-	cached, ok := s.images[region]
+	cached, ok := s.images[key]
 	s.mu.Unlock()
 	if ok && time.Since(cached.at) < 24*time.Hour {
-		return cached.id, nil
+		return osName, cached.id, nil
 	}
 
-	id, err := s.cloud.ImageFromFamily(ctx, region, s.cfg.ImageFamily)
+	id, err := s.cloud.ImageFromFamily(ctx, region, family)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	s.mu.Lock()
-	s.images[region] = cachedImage{id: id, at: time.Now()}
+	s.images[key] = cachedImage{id: id, at: time.Now()}
 	s.mu.Unlock()
-	return id, nil
+	return osName, id, nil
+}
+
+/**
+ * license 返回镜像在机型上每小时另收的授权费, 查到的一直缓存; 机型在这个可用区开不了时 ok 为 false。
+ */
+func (s *Service) license(ctx context.Context, region, zone, instanceType, image string) (float64, bool, error) {
+	key := region + "/" + instanceType + "/" + image
+	s.mu.Lock()
+	cached, ok := s.licenses[key]
+	s.mu.Unlock()
+	if ok {
+		return cached, true, nil
+	}
+
+	price, ok, err := s.cloud.ImagePrice(ctx, region, zone, instanceType, image)
+	if err != nil || !ok {
+		return 0, ok, err
+	}
+
+	s.mu.Lock()
+	s.licenses[key] = price
+	s.mu.Unlock()
+	return price, true, nil
 }
 
 /**
@@ -398,6 +491,14 @@ func toView(slot alicloud.Slot) SlotView {
 		Reclaiming:   slot.Reclaiming,
 		Volume:       slot.Tags[volumeTag],
 		Owner:        slot.Tags[ownerTag],
+		OS:           "linux",
+		GPU:          slot.Tags[gpuTag],
+	}
+	if slot.Tags[osTag] == "windows" {
+		view.OS = "windows"
+		view.SSHUser = "Administrator"
+		view.RDPPort = rdpPort
+		view.Password = slot.Tags[passwordTag]
 	}
 	return view
 }
@@ -422,11 +523,18 @@ func (s *Service) find(ctx context.Context, name string) (alicloud.Slot, error) 
  * Create 按规格开最便宜的一台 slot, 等到 ssh 端口能连上才返回。
  */
 func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, error) {
+	// Windows 带显卡要七八分钟, 调用方等不及断开了也要开完, 之后从 list_slots 找到它
+	ctx = context.WithoutCancel(ctx)
+
 	region, err := s.region(req.Region)
 	if err != nil {
 		return SlotView{}, err
 	}
 	req.Region = region
+
+	if req.OS == "windows" && req.Volume != "" {
+		return SlotView{}, errors.New("windows slots do not take a volume yet")
+	}
 
 	ttl := req.TTLMinutes
 	if ttl == 0 {
@@ -466,7 +574,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, erro
  * launch 检查上限后开机, 等它跑起来、挂好盘、ssh 能连; 中途失败就把机器删掉。
  */
 func (s *Service) launch(ctx context.Context, name string, req CreateRequest, quote Quote, ttl int, keys []string, diskID string) (SlotView, error) {
-	image, err := s.image(ctx, req.Region)
+	osName, image, err := s.osImage(ctx, req.Region, req.OS)
 	if err != nil {
 		return SlotView{}, err
 	}
@@ -475,12 +583,16 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 		kindTag:  "slot",
 		slotTag:  name,
 		priceTag: strconv.FormatFloat(quote.PricePerHour, 'f', -1, 64),
+		osTag:    osName,
 	}
 	if req.Volume != "" {
 		tags[volumeTag] = req.Volume
 	}
 	if req.Owner != "" {
 		tags[ownerTag] = req.Owner
+	}
+	if quote.GPU != "" {
+		tags[gpuTag] = quote.GPU
 	}
 
 	spec := alicloud.SlotSpec{
@@ -489,10 +601,21 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 		Zone:          quote.Zone,
 		InstanceType:  quote.InstanceType,
 		ImageID:       image,
-		UserData:      bootScript(keys, diskID),
 		BandwidthMbps: s.cfg.BandwidthMbps,
 		ReleaseAt:     time.Now().Add(time.Duration(ttl) * time.Minute),
 		Tags:          tags,
+	}
+
+	// Windows 不走 UserData, 跑起来以后用云助手装 sshd 和显卡驱动
+	setup := ""
+	if osName == "windows" {
+		// 阿里云要求大写、小写、数字、符号里至少三种
+		spec.Password = "Gl-" + strings.ToLower(rand.Text()[:8]) + rand.Text()[:8] + "9"
+		spec.SystemDiskGiB = 60
+		tags[passwordTag] = spec.Password
+		setup = windowsSetup(keys, quote)
+	} else {
+		spec.UserData = bootScript(keys, diskID)
 	}
 
 	id, err := s.launchWithinLimits(ctx, spec, quote.PricePerHour)
@@ -501,7 +624,7 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 	}
 	log.Printf("[Info] slot %s launched as %s, %s in %s at %g/h", name, id, quote.InstanceType, quote.Zone, quote.PricePerHour)
 
-	slot, err := s.waitReady(ctx, name, diskID)
+	slot, err := s.waitReady(ctx, name, diskID, setup, quote.GPU != "")
 	if err != nil {
 		// 开出来却用不了的机器不留着计费
 		delErr := s.cloud.DeleteSlot(context.WithoutCancel(ctx), req.Region, id)
@@ -540,9 +663,9 @@ func (s *Service) launchWithinLimits(ctx context.Context, spec alicloud.SlotSpec
 }
 
 /**
- * waitReady 等 slot 跑起来, 有盘就挂上, 再等 ssh 端口能连。
+ * waitReady 等 slot 跑起来, 有盘就挂上, 有 setup 就用云助手跑 (reboot 时跑完重启), 再等 ssh 端口能连。
  */
-func (s *Service) waitReady(ctx context.Context, name, diskID string) (alicloud.Slot, error) {
+func (s *Service) waitReady(ctx context.Context, name, diskID, setup string, reboot bool) (alicloud.Slot, error) {
 	var slot alicloud.Slot
 	err := poll(ctx, 3*time.Second, 5*time.Minute, func() (bool, error) {
 		found, err := s.find(ctx, name)
@@ -564,6 +687,23 @@ func (s *Service) waitReady(ctx context.Context, name, diskID string) (alicloud.
 		err = s.waitDisk(ctx, slot.Region, diskID, "In_use")
 		if err != nil {
 			return alicloud.Slot{}, err
+		}
+	}
+
+	if setup != "" {
+		output, err := s.cloud.RunPowerShell(ctx, slot.Region, slot.ID, setup)
+		if err != nil {
+			return alicloud.Slot{}, fmt.Errorf("setup: %w", err)
+		}
+		log.Printf("[Info] slot %s set up: %s", name, strings.TrimSpace(output))
+
+		if reboot {
+			err = s.cloud.RebootSlot(ctx, slot.Region, slot.ID)
+			if err != nil {
+				return alicloud.Slot{}, err
+			}
+			// 重启请求发出后 sshd 还会应答一小会儿, 先等它真的停下来
+			time.Sleep(30 * time.Second)
 		}
 	}
 
@@ -691,6 +831,58 @@ else
   systemctl restart ssh
 fi
 `)
+	return b.String()
+}
+
+/**
+ * windowsSetup 是 Windows slot 跑起来后用云助手执行的 PowerShell: 装 sshd 听 22 和 443、放公钥, 带显卡时装 GRID 驱动。
+ */
+func windowsSetup(keys []string, quote Quote) string {
+	var b strings.Builder
+	b.WriteString(`$ErrorActionPreference = 'Stop'
+$cap = Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }
+Set-Service sshd -StartupType Automatic
+# 第一次启动才会生成 C:\ProgramData\ssh 下的配置和主机密钥
+Start-Service sshd
+Stop-Service sshd
+
+$conf = 'C:\ProgramData\ssh\sshd_config'
+$lines = Get-Content $conf | Where-Object { $_ -notmatch '^\s*#?\s*Port\s' }
+Set-Content $conf -Value (@('Port 22', 'Port 443') + $lines) -Encoding ascii
+
+$auth = 'C:\ProgramData\ssh\administrators_authorized_keys'
+$keys = @'
+`)
+	for _, key := range keys {
+		b.WriteString(strings.TrimSpace(key) + "\n")
+	}
+	b.WriteString(`'@
+Set-Content $auth -Value $keys -Encoding ascii
+# 只留 Administrators 和 SYSTEM, 不然 sshd 不认这个文件
+icacls.exe $auth /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+
+New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
+New-NetFirewallRule -Name gleaner-ssh -DisplayName 'gleaner ssh' -Direction Inbound -Protocol TCP -LocalPort 22,443 -Action Allow | Out-Null
+Start-Service sshd
+'sshd ready'
+`)
+
+	if quote.GPU != "" {
+		// vws 系列 (vGPU 切片) 和整卡机型用的是两个不同的驱动插件
+		plugin := "gpu_grid_driver_install"
+		if strings.Contains(quote.InstanceType, "-vws") {
+			plugin = "grid_driver_install"
+		}
+		fmt.Fprintf(&b, `
+$ErrorActionPreference = 'Continue'
+$installed = $(acs-plugin-manager --list --local)
+if ($installed | Select-String '%[1]s') { acs-plugin-manager --remove --plugin %[1]s }
+acs-plugin-manager --fetchTimeout 0 --exec --plugin %[1]s
+if ($LASTEXITCODE -ne 0) { throw "%[1]s exited $LASTEXITCODE" }
+'gpu driver installed'
+`, plugin)
+	}
 	return b.String()
 }
 

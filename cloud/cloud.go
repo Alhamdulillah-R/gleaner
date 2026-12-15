@@ -35,6 +35,8 @@ type Offering struct {
 	FamilyLevel string
 	// 突发型实例的基准 CPU 百分比, 其他机型为 nil
 	BaselineCPUPercent *int
+	// 显卡, 例如 NVIDIA A10*1/12; 没有显卡为空
+	GPU string
 }
 
 const (

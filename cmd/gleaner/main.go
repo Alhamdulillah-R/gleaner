@@ -51,6 +51,8 @@ func main() {
 		err = runCert(os.Args[2:])
 	case "spot":
 		err = runSpot(ctx, os.Args[2:])
+	case "forward":
+		err = runForward(ctx, os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -71,7 +73,31 @@ func usage() {
   gleaner agent   -driver <cloud driver>
   gleaner node    -driver <cloud driver>   (boot entry of the worker image, runs the agent)
   gleaner cert    -hosts <ip or name>[,...] -cert brain.crt -key brain.key
-  gleaner spot    -config spot.json   (temporary spot machines over MCP, without brain or gateway)`)
+  gleaner spot    -config spot.json   (temporary spot machines over MCP, without brain or gateway)
+  gleaner forward -token-file gleaner.token -listen 127.0.0.1:13389 <slot name>:<port>   (local port to a slot through gleaner spot)`)
+}
+
+/**
+ * runForward 把本地端口经 gleaner spot 的中转接到一台 slot 上, 比如给 mstsc 连 Windows slot 的 3389。
+ */
+func runForward(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("forward", flag.ExitOnError)
+	server := fs.String("server", "http://100.81.231.125:17670", "gleaner spot address")
+	tokenFile := fs.String("token-file", "", "file holding the gleaner spot token")
+	listen := fs.String("listen", "127.0.0.1:13389", "local address to listen on")
+	err := fs.Parse(args)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || *tokenFile == "" {
+		return errors.New("forward: usage: gleaner forward -token-file <file> [-listen addr] <slot name>:<port>")
+	}
+
+	raw, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return fmt.Errorf("forward: read token: %w", err)
+	}
+	return spot.Forward(ctx, *server, strings.TrimSpace(string(raw)), *listen, fs.Arg(0))
 }
 
 /**

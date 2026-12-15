@@ -71,6 +71,8 @@ type instanceSpec struct {
 	// 见 cloud.Offering.FamilyLevel
 	level              string
 	baselineCPUPercent *int
+	// 见 cloud.Offering.GPU
+	gpu string
 }
 
 // 一个地域里开机用的网络
@@ -246,9 +248,20 @@ func (p *Provider) Regions(ctx context.Context) ([]string, error) {
 }
 
 /**
- * Catalog 列出地域里所有可用区按量 spot 有货的机型, 带规格和中断率, 不带价格。
+ * Catalog 列出地域里所有可用区按量 spot 有货的机型, 带规格和中断率, 不带价格, 不含 GPU 机型。
  */
 func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering, error) {
+	return p.catalog(ctx, region, false)
+}
+
+/**
+ * CatalogWithGPU 和 Catalog 一样, 但也列出 GPU 机型。
+ */
+func (p *Provider) CatalogWithGPU(ctx context.Context, region string) ([]cloud.Offering, error) {
+	return p.catalog(ctx, region, true)
+}
+
+func (p *Provider) catalog(ctx context.Context, region string, withGPU bool) ([]cloud.Offering, error) {
 	client, err := p.ecs(region)
 	if err != nil {
 		return nil, err
@@ -275,7 +288,7 @@ func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering
 	for _, zone := range slices.Sorted(maps.Keys(stocked)) {
 		for _, instanceType := range slices.Sorted(maps.Keys(stocked[zone])) {
 			spec, ok := specs[instanceType]
-			if !ok {
+			if !ok || (spec.gpu != "" && !withGPU) {
 				continue
 			}
 
@@ -292,6 +305,7 @@ func (p *Provider) Catalog(ctx context.Context, region string) ([]cloud.Offering
 				Family:             spec.family,
 				FamilyLevel:        spec.level,
 				BaselineCPUPercent: spec.baselineCPUPercent,
+				GPU:                spec.gpu,
 			}
 			rate, ok := rates[zone+"/"+instanceType]
 			if ok {
@@ -356,7 +370,7 @@ func (p *Provider) SpotPrices(ctx context.Context, region, instanceType string) 
 }
 
 /**
- * instanceSpecs 返回所有机型的核数、内存、架构和级别, 第一次调用时全量查一遍, 带 GPU 的机型不收。
+ * instanceSpecs 返回所有机型的核数、内存、架构、级别和显卡, 第一次调用时全量查一遍。
  */
 func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client) (map[string]instanceSpec, error) {
 	p.mu.Lock()
@@ -381,7 +395,7 @@ func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client) (map[s
 
 		for _, it := range resp.Body.InstanceTypes.InstanceType {
 			arch, ok := goArch(dara.StringValue(it.CpuArchitecture))
-			if !ok || dara.Int32Value(it.GPUAmount) > 0 {
+			if !ok {
 				continue
 			}
 
@@ -390,6 +404,12 @@ func (p *Provider) instanceSpecs(ctx context.Context, client *ecs.Client) (map[s
 				memoryGiB: toFloat64(dara.Float32Value(it.MemorySize)),
 				arch:      arch,
 				family:    dara.StringValue(it.InstanceTypeFamily),
+			}
+			if dara.Int32Value(it.GPUAmount) > 0 {
+				spec.gpu = dara.StringValue(it.GPUSpec)
+				if spec.gpu == "" {
+					spec.gpu = "unknown"
+				}
 			}
 			switch dara.StringValue(it.InstanceFamilyLevel) {
 			case "EntryLevel":

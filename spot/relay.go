@@ -80,15 +80,15 @@ func (s *Service) relay(w http.ResponseWriter, r *http.Request) {
 }
 
 func closeWrite(conn net.Conn) {
-	tcp, ok := conn.(*net.TCPConn)
+	half, ok := conn.(interface{ CloseWrite() error })
 	if !ok {
 		return
 	}
 	// 对端先断开时这里必然报 not connected, 连接马上就整个关掉, 不用记
-	_ = tcp.CloseWrite()
+	_ = half.CloseWrite()
 }
 
-func closeConn(conn net.Conn, what string) {
+func closeConn(conn io.Closer, what string) {
 	err := conn.Close()
 	if err != nil {
 		log.Printf("[Warning] close %s: %v", what, err)

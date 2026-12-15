@@ -37,6 +37,10 @@ type Config struct {
 	VolumeCategory string `json:"volume_category"`
 	// 持久盘连续闲置多久后转快照冬眠
 	HibernateAfterHours int `json:"hibernate_after_hours"`
+	// Windows slot 用的公共镜像族, 例如 acs:win_2022_datacenter_x64_en; 空表示不开 Windows
+	WindowsImageFamily string `json:"windows_image_family"`
+	// gleaner 所在集群各节点的出口, 远程桌面这类不对公网开的端口只放行它们, 走 CONNECT 中转
+	RelayCIDRs []string `json:"relay_cidrs"`
 }
 
 /**
@@ -102,6 +106,9 @@ func (c *Config) Validate() error {
 	}
 	if c.HibernateAfterHours < 1 {
 		errs = append(errs, errors.New("hibernate_after_hours must be at least 1"))
+	}
+	if c.WindowsImageFamily != "" && len(c.RelayCIDRs) == 0 {
+		errs = append(errs, errors.New("relay_cidrs is required with windows_image_family, remote desktop is only opened to them"))
 	}
 
 	if len(errs) > 0 {
