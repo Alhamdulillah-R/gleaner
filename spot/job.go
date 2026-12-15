@@ -524,6 +524,17 @@ func (s *Service) watchJobSlot(ctx context.Context, j *job, slot SlotView) jobEn
 		}
 		failingSince = time.Time{}
 
+		// 不带保护期的 slot 不会主动换, 开机时定的释放时间一到云就直接删机, 来不及收尾
+		if time.Until(slot.ReleaseAt) < time.Hour {
+			extended, err := s.Extend(ctx, slot.Name, 120)
+			if err != nil {
+				log.Printf("[Warning] job %s: extend %s: %v", j.name, slot.Name, err)
+			} else {
+				slot.ReleaseAt = extended.ReleaseAt
+				j.event("extended %s until %s", slot.Name, extended.ReleaseAt.UTC().Format("15:04"))
+			}
+		}
+
 		status, state, _ := strings.Cut(strings.TrimSpace(out), "|")
 		// 看门狗写的是 running <开始时间>, exited <退出码>, checkpointed <退出码> <原因> <秒数>
 		fields := append(strings.Fields(status), "", "", "", "")
