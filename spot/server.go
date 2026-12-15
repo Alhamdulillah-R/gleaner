@@ -24,6 +24,8 @@ type quoteInput struct {
 	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows; windows prices include the license"`
 	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU, e.g. the cheap vGPU slices ecs.sgn7i-vws-* in ap-northeast-1c"`
 	Protect      *bool   `json:"protect,omitempty" jsonschema:"price with the 1 hour protection during which the cloud does not reclaim the slot, about 11-18% dearer; default true"`
+	// 三个入口共用的说明
+	MaxInterruptionRate float64 `json:"max_interruption_rate,omitempty" jsonschema:"skip offerings whose recent interruption rate (0-1, as in quote) is above this or unknown; 0 or omitted means no limit"`
 }
 
 /**
@@ -45,6 +47,8 @@ func (in quoteInput) request() QuoteRequest {
 		OS:           in.OS,
 		GPU:          in.GPU,
 		Protect:      protected(in.Protect),
+
+		MaxInterruptionRate: in.MaxInterruptionRate,
 	}
 }
 
@@ -63,6 +67,8 @@ type newSlotInput struct {
 	OS           string  `json:"os,omitempty" jsonschema:"linux (default) or windows (Server 2022 with desktop; remote desktop as Administrator with the returned password through CONNECT <name>:3389, about 5 minutes to boot, 7-8 with a GPU)"`
 	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU; on windows the GRID driver is installed before the slot is returned"`
 	Protect      *bool   `json:"protect,omitempty" jsonschema:"1 hour protection after launch during which the cloud does not reclaim the slot (see protected_until), about 11-18% dearer; default true"`
+
+	MaxInterruptionRate float64 `json:"max_interruption_rate,omitempty" jsonschema:"skip offerings whose recent interruption rate (0-1, as in quote) is above this or unknown; 0 or omitted means no limit"`
 }
 
 func (in newSlotInput) request() CreateRequest {
@@ -77,6 +83,8 @@ func (in newSlotInput) request() CreateRequest {
 			OS:           in.OS,
 			GPU:          in.GPU,
 			Protect:      protected(in.Protect),
+
+			MaxInterruptionRate: in.MaxInterruptionRate,
 		},
 		TTLMinutes: in.TTLMinutes,
 		Volume:     in.Volume,
@@ -105,6 +113,8 @@ type startJobInput struct {
 	Budget          float64 `json:"budget" jsonschema:"checkpoint and stop once the job's slots have cost this many CNY in total"`
 	Notify          string  `json:"notify" jsonschema:"coin namespace of the calling session; when the job ends or stalls gleaner posts to the coin board with this tag"`
 	Owner           string  `json:"owner,omitempty" jsonschema:"free-form label recorded on the slots, default job:<name>"`
+
+	MaxInterruptionRate float64 `json:"max_interruption_rate,omitempty" jsonschema:"launch slots only from offerings whose recent interruption rate (0-1, as in quote) is at most this; 0 or omitted means no limit"`
 }
 
 func (in startJobInput) request() JobRequest {
@@ -124,6 +134,8 @@ func (in startJobInput) request() JobRequest {
 		Budget:          in.Budget,
 		Notify:          in.Notify,
 		Owner:           in.Owner,
+
+		MaxInterruptionRate: in.MaxInterruptionRate,
 	}
 }
 

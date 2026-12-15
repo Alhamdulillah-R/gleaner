@@ -25,6 +25,7 @@ const jobSpentTag = "gleaner-job-spent"
 const jobRotationsTag = "gleaner-job-rotations"
 const jobNotifyTag = "gleaner-job-notify"
 const jobReasonTag = "gleaner-job-reason"
+const jobAvoidTag = "gleaner-job-avoid"
 
 // 盘上放 job 脚本、状态和日志的目录
 const jobDir = "/work/.gleaner"
@@ -48,6 +49,8 @@ type JobRequest struct {
 	InstanceType string
 	// 不带保护期时不主动换机, 只靠回收预警收尾
 	Protect bool
+	// 中断率上限 (0~1), 0 表示不限
+	MaxInterruptionRate float64
 	// 都为空表示沿用盘上已有的脚本
 	Run        string
 	Checkpoint string
@@ -205,6 +208,8 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 			Arch:         req.Arch,
 			InstanceType: req.InstanceType,
 			Protect:      req.Protect,
+
+			MaxInterruptionRate: req.MaxInterruptionRate,
 		},
 		deadline:  time.Now().Add(time.Duration(deadline) * time.Minute),
 		budget:    req.Budget,
@@ -351,10 +356,32 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 	}
 
 	j.mu.Lock()
-	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s;zone=%s;protect=%d", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType, j.spec.Zone, spotDuration(j.spec.Protect))
+	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s;zone=%s;protect=%d;irate=%g", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType, j.spec.Zone, spotDuration(j.spec.Protect), j.spec.MaxInterruptionRate)
 	reason := j.reason
 	if len(reason) > 120 {
 		reason = reason[:120]
+	}
+	// 只留一小时内的, 新的在前; tag 值最长 128, 放不下的旧记录丢掉
+	var recent []string
+	for t, at := range j.reclaimed {
+		if time.Since(at) < time.Hour {
+			recent = append(recent, t+"@"+strconv.FormatInt(at.Unix(), 10))
+		}
+	}
+	slices.SortFunc(recent, func(a, b string) int {
+		_, ta, _ := strings.Cut(a, "@")
+		_, tb, _ := strings.Cut(b, "@")
+		return strings.Compare(tb, ta)
+	})
+	avoid := ""
+	for _, entry := range recent {
+		if len(avoid)+len(entry)+1 > 128 {
+			break
+		}
+		if avoid != "" {
+			avoid += ","
+		}
+		avoid += entry
 	}
 	tags := map[string]string{
 		jobTag:          j.phase,
@@ -365,6 +392,7 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 		jobRotationsTag: strconv.Itoa(j.rotations),
 		jobNotifyTag:    j.notify,
 		jobReasonTag:    reason,
+		jobAvoidTag:     avoid,
 	}
 	j.mu.Unlock()
 
@@ -833,7 +861,17 @@ func jobFromDisk(region, diskID string, tags map[string]string) *job {
 		// 早先的 job 没有这一项, 都是带保护期的
 		case "protect":
 			j.spec.Protect = value != "0"
+		case "irate":
+			j.spec.MaxInterruptionRate, _ = strconv.ParseFloat(value, 64)
 		}
+	}
+	for _, entry := range strings.Split(tags[jobAvoidTag], ",") {
+		instanceType, at, ok := strings.Cut(entry, "@")
+		if !ok {
+			continue
+		}
+		unix, _ := strconv.ParseInt(at, 10, 64)
+		j.reclaimed[instanceType] = time.Unix(unix, 0)
 	}
 	return j
 }

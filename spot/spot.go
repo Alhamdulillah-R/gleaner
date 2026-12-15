@@ -99,6 +99,8 @@ type QuoteRequest struct {
 	Protect bool
 	// 不要的机型, job 换机时避开刚被回收的
 	ExcludeTypes []string
+	// 中断率上限 (0~1), 0 表示不限; 设了上限时不给查不到中断率的
+	MaxInterruptionRate float64
 }
 
 /**
@@ -279,6 +281,9 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 			continue
 		}
 		if req.Zone != "" && off.Zone != req.Zone {
+			continue
+		}
+		if req.MaxInterruptionRate > 0 && (off.InterruptionRate == nil || *off.InterruptionRate > req.MaxInterruptionRate) {
 			continue
 		}
 		byType[off.InstanceType] = append(byType[off.InstanceType], off)

@@ -26,6 +26,8 @@ Kubernetes deployment. The same tools are served over MCP at `/mcp` and as REST 
 - Every slot has a release time (`ttl_minutes`, 60 to `max_ttl_minutes`), so a forgotten
   slot never runs for long. `max_slots` and `max_spend_per_hour` cap the total.
 - `protect` (default true) buys the first hour without reclaims, at roughly 12% more.
+- `cpu` and `memory_gib` are minimums. `max_interruption_rate` (0 to 1, as `quote`
+  reports it) skips offers the cloud rates above it; offers without a rate are skipped too.
 - `os` is `linux` (Ubuntu, root) or `windows` (Server with desktop, `Administrator`, the
   password comes back from `new_slot`). `gpu: true` allows GPU types, including sliced
   vGPU types such as `sgn7i-vws`; Windows slots install the GRID driver at boot.
