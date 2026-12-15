@@ -32,13 +32,34 @@ func sshKey(token string) (ssh.Signer, string, error) {
  * dialSlot 用 gleaner 的密钥以 root 登录 slot。
  */
 func (s *Service) dialSlot(ip string) (*ssh.Client, error) {
-	return ssh.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(sshPort)), &ssh.ClientConfig{
+	addr := net.JoinHostPort(ip, strconv.Itoa(sshPort))
+	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	// ClientConfig.Timeout 只管 TCP 建连; 机器卡死时内核照样接 TCP, sshd 却不发 banner, 握手会一直挂着
+	err = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if err != nil {
+		closeConn(conn, "ssh to "+addr)
+		return nil, err
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
 		User: "root",
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(s.signer)},
 		// slot 都是临时机器, 每台的主机密钥都不一样, 没有可比对的
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         15 * time.Second,
 	})
+	// 握手失败时 NewClientConn 已经关了 conn
+	if err != nil {
+		return nil, err
+	}
+	err = conn.SetDeadline(time.Time{})
+	if err != nil {
+		closeConn(sshConn, "ssh to "+addr)
+		return nil, err
+	}
+	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
 /**
