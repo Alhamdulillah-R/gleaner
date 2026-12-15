@@ -93,6 +93,8 @@ type startJobInput struct {
 	Name            string  `json:"name" jsonschema:"job name, also the name of its persistent volume mounted at /work (created when missing, with volume_gib); one job per volume"`
 	VolumeGiB       int     `json:"volume_gib,omitempty" jsonschema:"size of the volume when it does not exist yet, at least 20"`
 	Region          string  `json:"region,omitempty" jsonschema:"enabled region, default the first one; ignored for an existing volume, which pins its zone"`
+	Zone            string  `json:"zone,omitempty" jsonschema:"zone for a new volume, default the cheapest; an existing volume stays in its own zone"`
+	Protect         *bool   `json:"protect,omitempty" jsonschema:"launch slots with the 1 hour protection and rotate before it ends, default true; false is cheaper and relies only on the 5 minute reclaim notice"`
 	CPU             int     `json:"cpu,omitempty" jsonschema:"minimum vCPUs"`
 	MemoryGiB       float64 `json:"memory_gib,omitempty" jsonschema:"minimum memory in GiB"`
 	Arch            string  `json:"arch,omitempty" jsonschema:"amd64 (default) or arm64"`
@@ -110,6 +112,8 @@ func (in startJobInput) request() JobRequest {
 		Name:            in.Name,
 		VolumeGiB:       in.VolumeGiB,
 		Region:          in.Region,
+		Zone:            in.Zone,
+		Protect:         protected(in.Protect),
 		CPU:             in.CPU,
 		MemoryGiB:       in.MemoryGiB,
 		Arch:            in.Arch,

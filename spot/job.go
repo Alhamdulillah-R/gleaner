@@ -38,12 +38,16 @@ type JobRequest struct {
 	// job 名, 也是它的持久盘名
 	Name string
 	// 盘还不存在时新建的大小
-	VolumeGiB    int
-	Region       string
+	VolumeGiB int
+	Region    string
+	// 只决定新盘建在哪个可用区, 已有的盘锁在它自己的可用区
+	Zone         string
 	CPU          int
 	MemoryGiB    float64
 	Arch         string
 	InstanceType string
+	// 不带保护期时不主动换机, 只靠回收预警收尾
+	Protect bool
 	// 都为空表示沿用盘上已有的脚本
 	Run        string
 	Checkpoint string
@@ -195,11 +199,12 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 		region: region,
 		spec: QuoteRequest{
 			Region:       region,
+			Zone:         req.Zone,
 			CPU:          req.CPU,
 			MemoryGiB:    req.MemoryGiB,
 			Arch:         req.Arch,
 			InstanceType: req.InstanceType,
-			Protect:      true,
+			Protect:      req.Protect,
 		},
 		deadline:  time.Now().Add(time.Duration(deadline) * time.Minute),
 		budget:    req.Budget,
@@ -261,7 +266,10 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
  */
 func (s *Service) launchJobSlot(ctx context.Context, j *job, volumeGiB int, owner string, prepare func(*ssh.Client) error) (SlotView, error) {
 	spec := j.spec
-	spec.ExcludeTypes = j.avoidTypes()
+	// 点名了机型就只有它可选, 避开它等于开不出机器
+	if spec.InstanceType == "" {
+		spec.ExcludeTypes = j.avoidTypes()
+	}
 	if owner == "" {
 		owner = "job:" + j.name
 	}
@@ -343,7 +351,7 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 	}
 
 	j.mu.Lock()
-	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType)
+	spec := fmt.Sprintf("cpu=%d;mem=%g;arch=%s;type=%s;zone=%s;protect=%d", j.spec.CPU, j.spec.MemoryGiB, j.spec.Arch, j.spec.InstanceType, j.spec.Zone, spotDuration(j.spec.Protect))
 	reason := j.reason
 	if len(reason) > 120 {
 		reason = reason[:120]
@@ -809,6 +817,11 @@ func jobFromDisk(region, diskID string, tags map[string]string) *job {
 			j.spec.Arch = value
 		case "type":
 			j.spec.InstanceType = value
+		case "zone":
+			j.spec.Zone = value
+		// 早先的 job 没有这一项, 都是带保护期的
+		case "protect":
+			j.spec.Protect = value != "0"
 		}
 	}
 	return j

@@ -429,6 +429,13 @@ Because one call may take several round trips, the latency between client and ga
 adds up quickly. Placement therefore uses measured end-to-end latency instead of
 theoretical values.
 
+## Temporary machines and jobs
+
+`gleaner spot` is a separate subcommand that does not use the scheduler: it opens
+temporary spot machines on request, over MCP and REST, with persistent volumes that
+hibernate to snapshots, and keeps long jobs running across reclaims by checkpointing and
+resuming on a new machine. See [docs/spot.md](docs/spot.md).
+
 ## Roadmap
 
 | Version | Scope |
@@ -441,7 +448,7 @@ theoretical values.
 
 ## Non-goals
 
-- Stateful workloads and anything that needs checkpointing
+- Stateful workloads and anything that needs checkpointing in the scheduler (`gleaner spot` jobs cover checkpointed batch work)
 - Replacing Kubernetes or a general-purpose scheduler
 - Long-running jobs that cannot be retried
 
