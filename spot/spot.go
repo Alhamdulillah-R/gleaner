@@ -17,6 +17,7 @@ import (
 
 	"github.com/Alhamdulillah-R/gleaner/cloud"
 	"github.com/Alhamdulillah-R/gleaner/cloud/alicloud"
+	"golang.org/x/crypto/ssh"
 )
 
 // ==========================================================================
@@ -56,6 +57,11 @@ type Service struct {
 	// 地域/机型/镜像 -> 镜像每小时另收的费用 (Windows 授权)
 	licenses    map[string]float64
 	volumeLocks map[string]*sync.Mutex
+	jobs        map[string]*job
+
+	// gleaner 自己登录 slot 的密钥, 公钥放进每台 slot
+	signer    ssh.Signer
+	publicKey string
 }
 
 type cachedCatalog struct {
@@ -91,6 +97,8 @@ type QuoteRequest struct {
 	GPU bool
 	// 开机后 1 小时内不被回收, 贵一成多
 	Protect bool
+	// 不要的机型, job 换机时避开刚被回收的
+	ExcludeTypes []string
 }
 
 /**
@@ -183,6 +191,11 @@ func New(ctx context.Context, cfg *Config) (*Service, error) {
 		}
 	}
 
+	signer, publicKey, err := sshKey(cfg.Token)
+	if err != nil {
+		return nil, fmt.Errorf("spot: ssh key: %w", err)
+	}
+
 	s := &Service{
 		cfg:         cfg,
 		cloud:       provider,
@@ -191,6 +204,9 @@ func New(ctx context.Context, cfg *Config) (*Service, error) {
 		images:      map[string]cachedImage{},
 		licenses:    map[string]float64{},
 		volumeLocks: map[string]*sync.Mutex{},
+		jobs:        map[string]*job{},
+		signer:      signer,
+		publicKey:   publicKey,
 	}
 	return s, nil
 }
@@ -251,6 +267,9 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) ([]Quote, error) 
 			continue
 		}
 		if req.InstanceType != "" && off.InstanceType != req.InstanceType {
+			continue
+		}
+		if slices.Contains(req.ExcludeTypes, off.InstanceType) {
 			continue
 		}
 		if req.InstanceType == "" && off.MemoryGiB < minMemory {
@@ -573,6 +592,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, erro
 	if len(keys) == 0 {
 		return SlotView{}, errors.New("no ssh public key: pass ssh_public_key or set authorized_keys in the config")
 	}
+	keys = append(keys, s.publicKey)
 
 	name := "slot-" + strings.ToLower(rand.Text()[:6])
 

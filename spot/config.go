@@ -41,6 +41,20 @@ type Config struct {
 	WindowsImageFamily string `json:"windows_image_family"`
 	// gleaner 所在集群各节点的出口, 远程桌面这类不对公网开的端口只放行它们, 走 CONNECT 中转
 	RelayCIDRs []string `json:"relay_cidrs"`
+	// job 结束或卡住时往敲敲 (coin 的公共板) 发帖通知开 job 的会话; 空表示不能开 job
+	Board *BoardConfig `json:"board"`
+}
+
+/**
+ * BoardConfig 是 gleaner 在 coin 里的身份。
+ */
+type BoardConfig struct {
+	// coin 服务地址, 例如 http://memory-recall-coin.memory-recall-coin.svc:8080
+	URL   string `json:"url"`
+	Token string `json:"token"`
+	// device_register 给 gleaner 发的身份
+	InstallationCode string `json:"installation_code"`
+	DeviceCode       string `json:"device_code"`
 }
 
 /**
@@ -109,6 +123,9 @@ func (c *Config) Validate() error {
 	}
 	if c.WindowsImageFamily != "" && len(c.RelayCIDRs) == 0 {
 		errs = append(errs, errors.New("relay_cidrs is required with windows_image_family, remote desktop is only opened to them"))
+	}
+	if c.Board != nil && (c.Board.URL == "" || c.Board.Token == "" || c.Board.InstallationCode == "" || c.Board.DeviceCode == "") {
+		errs = append(errs, errors.New("board needs url, token, installation_code and device_code"))
 	}
 
 	if len(errs) > 0 {

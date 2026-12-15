@@ -89,6 +89,44 @@ func (in newSlotInput) request() CreateRequest {
 	return req
 }
 
+type startJobInput struct {
+	Name            string  `json:"name" jsonschema:"job name, also the name of its persistent volume mounted at /work (created when missing, with volume_gib); one job per volume"`
+	VolumeGiB       int     `json:"volume_gib,omitempty" jsonschema:"size of the volume when it does not exist yet, at least 20"`
+	Region          string  `json:"region,omitempty" jsonschema:"enabled region, default the first one; ignored for an existing volume, which pins its zone"`
+	CPU             int     `json:"cpu,omitempty" jsonschema:"minimum vCPUs"`
+	MemoryGiB       float64 `json:"memory_gib,omitempty" jsonschema:"minimum memory in GiB"`
+	Arch            string  `json:"arch,omitempty" jsonschema:"amd64 (default) or arm64"`
+	InstanceType    string  `json:"instance_type,omitempty" jsonschema:"exact instance type"`
+	Run             string  `json:"run,omitempty" jsonschema:"bash script run as root in /work; it must pick up where the previous run stopped, exit 0 means the job is done and non-zero means it failed. Omit run and checkpoint to resume a stopped or stalled job with the scripts already on the volume"`
+	Checkpoint      string  `json:"checkpoint,omitempty" jsonschema:"bash script run while run is still alive when its slot must go (reclaim notice, rotation before the 1 hour protection ends, deadline, budget, stop); it must leave /work resumable within 170 s, after it run's process group is killed. New scripts are drilled once: after 90 s of run gleaner checkpoints and resumes on another slot"`
+	DeadlineMinutes int     `json:"deadline_minutes,omitempty" jsonschema:"checkpoint and stop this many minutes after start, default 360, at most 10080"`
+	Budget          float64 `json:"budget" jsonschema:"checkpoint and stop once the job's slots have cost this many CNY in total"`
+	Notify          string  `json:"notify" jsonschema:"coin namespace of the calling session; when the job ends or stalls gleaner posts to the coin board with this tag"`
+	Owner           string  `json:"owner,omitempty" jsonschema:"free-form label recorded on the slots, default job:<name>"`
+}
+
+func (in startJobInput) request() JobRequest {
+	return JobRequest{
+		Name:            in.Name,
+		VolumeGiB:       in.VolumeGiB,
+		Region:          in.Region,
+		CPU:             in.CPU,
+		MemoryGiB:       in.MemoryGiB,
+		Arch:            in.Arch,
+		InstanceType:    in.InstanceType,
+		Run:             in.Run,
+		Checkpoint:      in.Checkpoint,
+		DeadlineMinutes: in.DeadlineMinutes,
+		Budget:          in.Budget,
+		Notify:          in.Notify,
+		Owner:           in.Owner,
+	}
+}
+
+type jobsOutput struct {
+	Jobs []JobView `json:"jobs"`
+}
+
 type nameInput struct {
 	Name string `json:"name" jsonschema:"slot or volume name"`
 }
@@ -149,6 +187,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	go s.RunHibernator(ctx)
+	go s.ResumeJobs(ctx)
 
 	errc := make(chan error, 1)
 	go func() {
@@ -284,6 +323,30 @@ func (s *Service) addRoutes(mux *http.ServeMux) {
 		err := s.DeleteVolume(r.Context(), name)
 		writeJSON(w, doneOutput{Done: "deleted " + name}, err)
 	})
+
+	handle("POST /v1/jobs", func(w http.ResponseWriter, r *http.Request) {
+		in := startJobInput{}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		job, err := s.StartJob(r.Context(), in.request())
+		writeJSON(w, job, err)
+	})
+
+	handle("GET /v1/jobs", func(w http.ResponseWriter, r *http.Request) {
+		jobs, err := s.ListJobs(r.Context())
+		writeJSON(w, jobsOutput{Jobs: jobs}, err)
+	})
+
+	handle("GET /v1/jobs/{name}", func(w http.ResponseWriter, r *http.Request) {
+		job, err := s.JobStatus(r.Context(), r.PathValue("name"))
+		writeJSON(w, job, err)
+	})
+
+	handle("POST /v1/jobs/{name}/stop", func(w http.ResponseWriter, r *http.Request) {
+		job, err := s.StopJob(r.Context(), r.PathValue("name"))
+		writeJSON(w, job, err)
+	})
 }
 
 /**
@@ -365,5 +428,41 @@ func (s *Service) addTools(server *mcp.Server) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in nameInput) (*mcp.CallToolResult, doneOutput, error) {
 		err := s.DeleteVolume(ctx, in.Name)
 		return nil, doneOutput{Done: "deleted " + in.Name}, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "start_job",
+		Description: "Hand gleaner a long Linux job on spot machines and get notified on the coin board when it ends. " +
+			"gleaner launches a protected slot with the job's volume at /work, runs the run script under a watchdog, and keeps it going across machines: " +
+			"before the 1 hour protection ends, or on a reclaim notice, the checkpoint script runs and the job resumes on a new slot with the same volume. " +
+			"It stops at done, failure, deadline, budget, stop_job, or when no slot can be launched in the volume's zone (stalled). " +
+			"Returns after the first slot is running (1-2 minutes); logs are in /work/.gleaner/run.log.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in startJobInput) (*mcp.CallToolResult, JobView, error) {
+		job, err := s.StartJob(ctx, in.request())
+		return nil, job, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "job_status",
+		Description: "Show one job: phase, current slot, spend, rotations, recent events, and the last lines of run.log while a slot is up.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in nameInput) (*mcp.CallToolResult, JobView, error) {
+		job, err := s.JobStatus(ctx, in.Name)
+		return nil, job, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_jobs",
+		Description: "List jobs, running and finished, as recorded on their volumes.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, jobsOutput, error) {
+		jobs, err := s.ListJobs(ctx)
+		return nil, jobsOutput{Jobs: jobs}, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "stop_job",
+		Description: "Stop a job: its slot runs the checkpoint script, then is dropped and the session is notified. The volume stays; start_job without run resumes it later.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in nameInput) (*mcp.CallToolResult, JobView, error) {
+		job, err := s.StopJob(ctx, in.Name)
+		return nil, job, err
 	})
 }

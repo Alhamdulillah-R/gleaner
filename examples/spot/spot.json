@@ -34,5 +34,11 @@
   "default_ttl_minutes": 120,
   "max_ttl_minutes": 1440,
   "volume_category": "cloud_auto",
-  "hibernate_after_hours": 72
+  "hibernate_after_hours": 72,
+  "board": {
+    "url": "http://memory-recall-coin.memory-recall-coin.svc:8080",
+    "token": "<coin api token>",
+    "installation_code": "<installation_code from device_register>",
+    "device_code": "<device_code from device_register>"
+  }
 }

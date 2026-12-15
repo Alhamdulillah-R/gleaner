@@ -787,6 +787,17 @@ func (p *Provider) CopySnapshot(ctx context.Context, region, snapshotID, destReg
  * TagSnapshot 给快照加 tag, 同名的覆盖。
  */
 func (p *Provider) TagSnapshot(ctx context.Context, region, snapshotID string, tags map[string]string) error {
+	return p.tagResource(ctx, region, "snapshot", snapshotID, tags)
+}
+
+/**
+ * TagDisk 给云盘加 tag, 同名的覆盖。
+ */
+func (p *Provider) TagDisk(ctx context.Context, region, diskID string, tags map[string]string) error {
+	return p.tagResource(ctx, region, "disk", diskID, tags)
+}
+
+func (p *Provider) tagResource(ctx context.Context, region, resourceType, id string, tags map[string]string) error {
 	client, err := p.ecs(region)
 	if err != nil {
 		return err
@@ -794,8 +805,8 @@ func (p *Provider) TagSnapshot(ctx context.Context, region, snapshotID string, t
 
 	req := &ecs.TagResourcesRequest{
 		RegionId:     dara.String(region),
-		ResourceType: dara.String("snapshot"),
-		ResourceId:   dara.StringSlice([]string{snapshotID}),
+		ResourceType: dara.String(resourceType),
+		ResourceId:   dara.StringSlice([]string{id}),
 	}
 	for _, k := range slices.Sorted(maps.Keys(tags)) {
 		req.Tag = append(req.Tag, &ecs.TagResourcesRequestTag{
@@ -806,7 +817,7 @@ func (p *Provider) TagSnapshot(ctx context.Context, region, snapshotID string, t
 
 	_, err = client.TagResourcesWithContext(ctx, req, &dara.RuntimeOptions{})
 	if err != nil {
-		return fmt.Errorf("alicloud: TagResources %s: %w", snapshotID, err)
+		return fmt.Errorf("alicloud: TagResources %s: %w", id, err)
 	}
 	return nil
 }
