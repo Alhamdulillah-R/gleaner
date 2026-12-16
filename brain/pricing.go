@@ -102,9 +102,34 @@ func (b *Brain) marketOf(driver, region string, want func(cloud.Offering) bool, 
 		return view
 	}
 
+	// 只给规格最贴近的 50 种机型查价, 查价接口每个地域每分钟限 500 次
+	seen := map[string]bool{}
+	var types []cloud.Offering
+	for _, off := range cat.offerings {
+		if !want(off) || seen[off.InstanceType] {
+			continue
+		}
+		seen[off.InstanceType] = true
+		types = append(types, off)
+	}
+	slices.SortFunc(types, func(a, b cloud.Offering) int {
+		return cmp.Or(
+			cmp.Compare(a.CPU, b.CPU),
+			cmp.Compare(a.MemoryGiB, b.MemoryGiB),
+			cmp.Compare(a.InstanceType, b.InstanceType),
+		)
+	})
+	if len(types) > 50 {
+		types = types[:50]
+	}
+	picked := map[string]bool{}
+	for _, off := range types {
+		picked[off.InstanceType] = true
+	}
+
 	waiting := map[string]bool{}
 	for _, off := range cat.offerings {
-		if !want(off) {
+		if !picked[off.InstanceType] {
 			continue
 		}
 
