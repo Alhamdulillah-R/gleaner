@@ -68,7 +68,8 @@ type newSlotInput struct {
 	GPU          bool    `json:"gpu,omitempty" jsonschema:"only types with a GPU; on windows the GRID driver is installed before the slot is returned"`
 	Protect      *bool   `json:"protect,omitempty" jsonschema:"1 hour protection after launch during which the cloud does not reclaim the slot (see protected_until), about 11-18% dearer; default true"`
 
-	MaxInterruptionRate float64 `json:"max_interruption_rate,omitempty" jsonschema:"skip offerings whose recent interruption rate (0-1, as in quote) is above this or unknown; 0 or omitted means no limit"`
+	MaxInterruptionRate float64  `json:"max_interruption_rate,omitempty" jsonschema:"skip offerings whose recent interruption rate (0-1, as in quote) is above this or unknown; 0 or omitted means no limit"`
+	Services            []string `json:"services,omitempty" jsonschema:"cluster services configured in gleaner (e.g. registry) to reach from the slot; each listens on 127.0.0.1:<port> of the slot as returned in services, tunnelled back through gleaner"`
 }
 
 func (in newSlotInput) request() CreateRequest {
@@ -90,6 +91,7 @@ func (in newSlotInput) request() CreateRequest {
 		Volume:     in.Volume,
 		VolumeGiB:  in.VolumeGiB,
 		Owner:      in.Owner,
+		Services:   in.Services,
 	}
 	if in.SSHPublicKey != "" {
 		req.SSHKeys = []string{in.SSHPublicKey}
@@ -117,7 +119,8 @@ type startJobInput struct {
 	Notify          string  `json:"notify" jsonschema:"coin namespace of the calling session; when the job ends or stalls gleaner posts to the coin board with this tag"`
 	Owner           string  `json:"owner,omitempty" jsonschema:"free-form label recorded on the slots, default job:<name>"`
 
-	MaxInterruptionRate float64 `json:"max_interruption_rate,omitempty" jsonschema:"launch slots only from offerings whose recent interruption rate (0-1, as in quote) is at most this; 0 or omitted means no limit"`
+	MaxInterruptionRate float64  `json:"max_interruption_rate,omitempty" jsonschema:"launch slots only from offerings whose recent interruption rate (0-1, as in quote) is at most this; 0 or omitted means no limit"`
+	Services            []string `json:"services,omitempty" jsonschema:"cluster services configured in gleaner (e.g. registry) that every slot of the job reaches on 127.0.0.1:<port>, as in new_slot"`
 }
 
 func (in startJobInput) request() JobRequest {
@@ -140,6 +143,7 @@ func (in startJobInput) request() JobRequest {
 		Budget:          in.Budget,
 		Notify:          in.Notify,
 		Owner:           in.Owner,
+		Services:        in.Services,
 
 		MaxInterruptionRate: in.MaxInterruptionRate,
 	}
@@ -161,6 +165,11 @@ type moveInput struct {
 type extendInput struct {
 	Name       string `json:"name" jsonschema:"slot name"`
 	TTLMinutes int    `json:"ttl_minutes" jsonschema:"new lifetime counted from now, in minutes, at least 60"`
+}
+
+type servicesInput struct {
+	Name     string   `json:"name" jsonschema:"slot name"`
+	Services []string `json:"services" jsonschema:"configured cluster services to add; the ones already connected stay"`
 }
 
 type quotesOutput struct {
@@ -210,6 +219,7 @@ func (s *Service) Run(ctx context.Context) error {
 
 	go s.RunHibernator(ctx)
 	go s.ResumeJobs(ctx)
+	go s.RunTunnels(ctx)
 
 	errc := make(chan error, 1)
 	go func() {
@@ -315,6 +325,15 @@ func (s *Service) addRoutes(mux *http.ServeMux) {
 		writeJSON(w, slot, err)
 	})
 
+	handle("POST /v1/slots/{name}/services", func(w http.ResponseWriter, r *http.Request) {
+		in := servicesInput{}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		slot, err := s.AddServices(r.Context(), r.PathValue("name"), in.Services)
+		writeJSON(w, slot, err)
+	})
+
 	handle("DELETE /v1/slots/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		err := s.Drop(r.Context(), name)
@@ -407,6 +426,14 @@ func (s *Service) addTools(server *mcp.Server) {
 		Description: "Set a slot to be released ttl_minutes from now.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in extendInput) (*mcp.CallToolResult, SlotView, error) {
 		slot, err := s.Extend(ctx, in.Name, in.TTLMinutes)
+		return nil, slot, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "add_services",
+		Description: "Connect more configured cluster services (e.g. registry) to a live slot, each on 127.0.0.1:<port> of the slot as returned in services.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in servicesInput) (*mcp.CallToolResult, SlotView, error) {
+		slot, err := s.AddServices(ctx, in.Name, in.Services)
 		return nil, slot, err
 	})
 

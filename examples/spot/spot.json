@@ -35,6 +35,12 @@
   "max_ttl_minutes": 1440,
   "volume_category": "cloud_auto",
   "hibernate_after_hours": 72,
+  "services": {
+    "registry": {
+      "target": "<cluster registry host:port>",
+      "slot_port": 5000
+    }
+  },
   "board": {
     "url": "http://memory-recall-coin.memory-recall-coin.svc:8080",
     "token": "<coin api token>",

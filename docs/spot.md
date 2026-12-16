@@ -21,6 +21,7 @@ Kubernetes deployment. The same tools are served over MCP at `/mcp` and as REST 
 | `new_slot` | `POST /v1/slots` | Launch the cheapest match; returns once ssh answers |
 | `list_slots` | `GET /v1/slots` | Live slots, release time, `reclaiming` |
 | `extend_slot` | `POST /v1/slots/{name}/extend` | Move the release time |
+| `add_services` | `POST /v1/slots/{name}/services` | Connect more cluster services, see below |
 | `drop_slot` | `DELETE /v1/slots/{name}` | Flush the volume, release, wait for the volume to detach |
 
 - Every slot has a release time (`ttl_minutes`, 60 to `max_ttl_minutes`), so a forgotten
@@ -43,6 +44,29 @@ local port:
 ```
 gleaner forward -token-file gleaner.token -listen 127.0.0.1:13389 slot-abc123:3389
 ```
+
+### Cluster services from a slot
+
+The other direction: a slot reaches a few services next to gleaner, such as a private
+registry, without being on that network. Only services listed in the config can be
+reached:
+
+```json
+"services": {
+  "registry": {"target": "10.43.42.252:5000", "slot_port": 5000}
+}
+```
+
+`new_slot` and `start_job` take `services: ["registry"]`. gleaner keeps an ssh connection
+to the slot and asks its sshd for a remote forward, so `127.0.0.1:5000` on the slot leads
+to `10.43.42.252:5000` through gleaner. `new_slot` returns once the ports are listening,
+and `list_slots` shows them as `services: {"registry": 5000}`. `add_services`
+(`POST /v1/slots/{name}/services`) connects more to a live slot.
+
+gleaner only forwards TCP; the service's own login (for example `docker login
+127.0.0.1:5000`) is up to the caller. Docker treats `127.0.0.0/8` as an insecure registry,
+so plain-HTTP registries work without daemon changes. After a gleaner restart the
+forwards come back within a minute.
 
 ## Volumes
 

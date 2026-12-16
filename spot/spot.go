@@ -31,6 +31,7 @@ const osTag = "gleaner-os"
 const gpuTag = "gleaner-gpu"
 const passwordTag = "gleaner-password"
 const protectTag = "gleaner-protect"
+const servicesTag = "gleaner-services"
 
 // slot 的 sshd 同时听 22 和 443, claudius Pod 出口会断目标端口 22
 const sshPort = 443
@@ -62,6 +63,10 @@ type Service struct {
 	// gleaner 自己登录 slot 的密钥, 公钥放进每台 slot
 	signer    ssh.Signer
 	publicKey string
+
+	// 按 slot 名, 反向接服务的 ssh 连接; tunnelMu 让同一时间只有一处在建连接
+	tunnels  map[string]*tunnel
+	tunnelMu sync.Mutex
 }
 
 type cachedCatalog struct {
@@ -137,6 +142,8 @@ type CreateRequest struct {
 	SSHKeys []string
 	// 谁开的, 只记在 tag 上
 	Owner string
+	// 要在 slot 的 127.0.0.1 上接通的服务, 名字是配置里 services 的
+	Services []string
 }
 
 /**
@@ -169,6 +176,8 @@ type SlotView struct {
 	// Windows 远程桌面: 用户 Administrator, 经 CONNECT <name>:3389 中转连
 	RDPPort  int    `json:"rdp_port,omitempty"`
 	Password string `json:"password,omitempty"`
+	// 服务名 -> slot 上 127.0.0.1 的端口, 经 gleaner 接到集群里的服务
+	Services map[string]int `json:"services,omitempty"`
 }
 
 /**
@@ -209,6 +218,7 @@ func New(ctx context.Context, cfg *Config) (*Service, error) {
 		jobs:        map[string]*job{},
 		signer:      signer,
 		publicKey:   publicKey,
+		tunnels:     map[string]*tunnel{},
 	}
 	return s, nil
 }
@@ -543,6 +553,7 @@ func toView(slot alicloud.Slot) SlotView {
 		Owner:        slot.Tags[ownerTag],
 		OS:           "linux",
 		GPU:          slot.Tags[gpuTag],
+		Services:     parseServices(slot.Tags[servicesTag]),
 	}
 	if slot.Tags[protectTag] == "1" {
 		view.ProtectedUntil = slot.CreatedAt.Add(time.Hour)
@@ -573,12 +584,37 @@ func (s *Service) find(ctx context.Context, name string) (alicloud.Slot, error) 
 }
 
 /**
- * Create 按规格开最便宜的一台 slot, 等到 ssh 端口能连上才返回。
+ * Create 按规格开最便宜的一台 slot, 等到 ssh 端口能连上、要的服务都接通才返回。
  */
 func (s *Service) Create(ctx context.Context, req CreateRequest) (SlotView, error) {
 	// Windows 带显卡要七八分钟, 调用方等不及断开了也要开完, 之后从 list_slots 找到它
 	ctx = context.WithoutCancel(ctx)
 
+	_, err := s.servicesTagValue(req.Services)
+	if err != nil {
+		return SlotView{}, err
+	}
+
+	slot, err := s.createSlot(ctx, req)
+	if err != nil || len(req.Services) == 0 {
+		return slot, err
+	}
+
+	err = s.openTunnel(slot, false)
+	if err != nil {
+		dropErr := s.Drop(ctx, slot.Name)
+		if dropErr != nil {
+			log.Printf("[Error] slot %s: drop after its services failed: %v", slot.Name, dropErr)
+		}
+		return SlotView{}, fmt.Errorf("slot %s: services: %w", slot.Name, err)
+	}
+	return slot, nil
+}
+
+/**
+ * createSlot 开机部分: 有盘先备好盘, 再开最便宜的一台。
+ */
+func (s *Service) createSlot(ctx context.Context, req CreateRequest) (SlotView, error) {
 	region, err := s.region(req.Region)
 	if err != nil {
 		return SlotView{}, err
@@ -644,6 +680,10 @@ func (s *Service) launch(ctx context.Context, name string, req CreateRequest, qu
 	}
 	if quote.GPU != "" {
 		tags[gpuTag] = quote.GPU
+	}
+	if len(req.Services) > 0 {
+		// Create 已经校验过
+		tags[servicesTag], _ = s.servicesTagValue(req.Services)
 	}
 
 	spec := alicloud.SlotSpec{
@@ -838,6 +878,8 @@ func (s *Service) Drop(ctx context.Context, name string) error {
 		}
 	}
 
+	s.closeTunnel(name)
+
 	err = s.cloud.DeleteSlot(ctx, slot.Region, slot.ID)
 	if err != nil {
 		return err
@@ -923,6 +965,8 @@ Port 22
 Port 443
 PasswordAuthentication no
 PermitRootLogin prohibit-password
+ClientAliveInterval 15
+ClientAliveCountMax 3
 EOF
 systemctl daemon-reload
 if systemctl is-active --quiet ssh.socket; then
@@ -959,8 +1003,8 @@ Start-Service sshd
 Stop-Service sshd
 
 $conf = 'C:\ProgramData\ssh\sshd_config'
-$lines = Get-Content $conf | Where-Object { $_ -notmatch '^\s*#?\s*Port\s' }
-Set-Content $conf -Value (@('Port 22', 'Port 443') + $lines) -Encoding ascii
+$lines = Get-Content $conf | Where-Object { $_ -notmatch '^\s*#?\s*(Port|ClientAliveInterval|ClientAliveCountMax)\s' }
+Set-Content $conf -Value (@('Port 22', 'Port 443', 'ClientAliveInterval 15', 'ClientAliveCountMax 3') + $lines) -Encoding ascii
 
 $auth = 'C:\ProgramData\ssh\administrators_authorized_keys'
 $keys = @'

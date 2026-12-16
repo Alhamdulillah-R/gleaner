@@ -27,6 +27,7 @@ const jobNotifyTag = "gleaner-job-notify"
 const jobReasonTag = "gleaner-job-reason"
 const jobAvoidTag = "gleaner-job-avoid"
 const jobHibernateTag = "gleaner-job-hibernate"
+const jobServicesTag = "gleaner-job-services"
 
 // 盘上放 job 脚本、状态和日志的目录
 const jobDir = "/work/.gleaner"
@@ -67,6 +68,8 @@ type JobRequest struct {
 	// 开 job 的会话的 coin namespace, 发敲敲用
 	Notify string
 	Owner  string
+	// 每台 slot 都接通的服务, 同 CreateRequest.Services
+	Services []string
 }
 
 /**
@@ -86,6 +89,7 @@ type JobView struct {
 	Spent     float64   `json:"spent"`
 	Rotations int       `json:"rotations"`
 	Notify    string    `json:"notify"`
+	Services  []string  `json:"services,omitempty"`
 	// 本次 gleaner 进程里记下的经过, 重启后清空
 	Events []string `json:"events,omitempty"`
 	// run.sh 输出的最后几十行, 只在 job_status 且 slot 活着时有
@@ -105,6 +109,7 @@ type job struct {
 	rotations int
 	notify    string
 	hibernate bool
+	services  []string
 	phase     string
 	reason    string
 	slot      string
@@ -177,6 +182,7 @@ func (j *job) view() JobView {
 		Spent:     j.spent,
 		Rotations: j.rotations,
 		Notify:    j.notify,
+		Services:  j.services,
 		Events:    slices.Clone(j.events),
 	}
 }
@@ -239,6 +245,7 @@ func (s *Service) StartJob(ctx context.Context, req JobRequest) (JobView, error)
 		budget:    req.Budget,
 		notify:    req.Notify,
 		hibernate: req.Hibernate,
+		services:  req.Services,
 		phase:     "running",
 		reclaimed: map[string]time.Time{},
 	}
@@ -311,6 +318,7 @@ func (s *Service) launchJobSlot(ctx context.Context, j *job, volumeGiB int, owne
 		Volume:       j.name,
 		VolumeGiB:    volumeGiB,
 		Owner:        owner,
+		Services:     j.services,
 	})
 	if err != nil {
 		return SlotView{}, err
@@ -409,6 +417,7 @@ func (s *Service) saveJob(ctx context.Context, j *job) error {
 		jobReasonTag:    reason,
 		jobAvoidTag:     avoid,
 		jobHibernateTag: strconv.FormatBool(j.hibernate),
+		jobServicesTag:  strings.Join(j.services, ","),
 	}
 	j.mu.Unlock()
 
@@ -904,6 +913,9 @@ func jobFromDisk(region, diskID string, tags map[string]string) *job {
 		j.spec.OS = "linux"
 	}
 	j.hibernate = tags[jobHibernateTag] == "true"
+	if tags[jobServicesTag] != "" {
+		j.services = strings.Split(tags[jobServicesTag], ",")
+	}
 	for _, entry := range strings.Split(tags[jobAvoidTag], ",") {
 		instanceType, at, ok := strings.Cut(entry, "@")
 		if !ok {

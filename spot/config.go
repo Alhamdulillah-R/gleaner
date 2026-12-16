@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"regexp"
 	"slices"
 )
+
+var serviceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 /**
  * Config 是 gleaner spot 的配置。
@@ -43,6 +47,18 @@ type Config struct {
 	RelayCIDRs []string `json:"relay_cidrs"`
 	// job 结束或卡住时往敲敲 (coin 的公共板) 发帖通知开 job 的会话; 空表示不能开 job
 	Board *BoardConfig `json:"board"`
+	// slot 能经 gleaner 反向访问的服务, 开机时按名字点; 没登记的一律访问不到
+	Services map[string]ServiceConfig `json:"services"`
+}
+
+/**
+ * ServiceConfig 是一个能让 slot 反向访问的服务。
+ */
+type ServiceConfig struct {
+	// gleaner 这边拨的地址, 例如 10.43.42.252:5000
+	Target string `json:"target"`
+	// slot 上在 127.0.0.1 监听的端口
+	SlotPort int `json:"slot_port"`
 }
 
 /**
@@ -126,6 +142,24 @@ func (c *Config) Validate() error {
 	}
 	if c.Board != nil && (c.Board.URL == "" || c.Board.Token == "" || c.Board.InstallationCode == "" || c.Board.DeviceCode == "") {
 		errs = append(errs, errors.New("board needs url, token, installation_code and device_code"))
+	}
+	ports := map[int]string{}
+	for name, svc := range c.Services {
+		if !serviceName.MatchString(name) {
+			errs = append(errs, fmt.Errorf("services: name %q must be lowercase letters, digits and hyphens", name))
+		}
+		_, _, err := net.SplitHostPort(svc.Target)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("services.%s: target must be host:port: %w", name, err))
+		}
+		if svc.SlotPort < 1 || svc.SlotPort > 65535 || svc.SlotPort == 22 || svc.SlotPort == sshPort || svc.SlotPort == rdpPort {
+			errs = append(errs, fmt.Errorf("services.%s: slot_port must be 1-65535 and not 22, %d or %d", name, sshPort, rdpPort))
+		}
+		other, ok := ports[svc.SlotPort]
+		if ok {
+			errs = append(errs, fmt.Errorf("services.%s and services.%s use the same slot_port %d", name, other, svc.SlotPort))
+		}
+		ports[svc.SlotPort] = name
 	}
 
 	if len(errs) > 0 {

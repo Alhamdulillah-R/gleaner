@@ -797,6 +797,13 @@ func (p *Provider) TagDisk(ctx context.Context, region, diskID string, tags map[
 	return p.tagResource(ctx, region, "disk", diskID, tags)
 }
 
+/**
+ * TagInstance 给实例加 tag, 同名的覆盖。
+ */
+func (p *Provider) TagInstance(ctx context.Context, region, instanceID string, tags map[string]string) error {
+	return p.tagResource(ctx, region, "instance", instanceID, tags)
+}
+
 func (p *Provider) tagResource(ctx context.Context, region, resourceType, id string, tags map[string]string) error {
 	client, err := p.ecs(region)
 	if err != nil {
